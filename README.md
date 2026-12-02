@@ -1,5 +1,11 @@
 # Amplicut
 
+[![CI](https://github.com/keithyin/amplicut/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/keithyin/amplicut/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/amplicut.svg)](https://crates.io/crates/amplicut)
+[![docs.rs](https://docs.rs/amplicut/badge.svg)](https://docs.rs/amplicut)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![MSRV](https://img.shields.io/badge/MSRV-1.85%2B-orange.svg)](Cargo.toml)
+
 **Amplicut** = *amplicon* + *cut*：把长读长 FASTQ 中每条 read 两端的 SSR 引物切掉，
 只保留引物之间的产物序列，并统一到 **F → R** 方向。它是本目录既有 primer-cut
 Python 脚本的 Rust 重实现，目标是**更快、更可监控、更容易审计**。
