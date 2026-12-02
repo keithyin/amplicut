@@ -1,6 +1,6 @@
 [package]
 name = "amplicut"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Fast, auditable primer cutting for long-read SSR FASTQ data"

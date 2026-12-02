@@ -71,7 +71,7 @@ pub struct Cli {
     pub out_dir: PathBuf,
 
     /// Keep both primers in the output (the full F+insert+rc(R) product).
-    #[arg(long, visible_alias = "amplicon")]
+    #[arg(long)]
     pub keep_primer: bool,
 
     /// Keep reads in their original orientation instead of normalizing to F->R.
@@ -82,13 +82,9 @@ pub struct Cli {
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(0..=5))]
     pub max_edits: u32,
 
-    /// Minimum read-level Q (mean base error probability -> Phred); reads below are filtered.
+    /// Minimum read-level Q (mean base error probability -> Phred); 0 disables filtering.
     #[arg(long, default_value_t = 20.0)]
     pub min_read_q: f64,
-
-    /// Disable read-level Q filtering (same as --min-read-q 0).
-    #[arg(long, alias = "no-read-qc")]
-    pub no_qc: bool,
 
     /// Minimum insert length after cutting; shorter products go to unmatched.
     #[arg(long, default_value_t = 15)]
@@ -122,9 +118,9 @@ pub struct Cli {
     #[arg(long, visible_alias = "merge")]
     pub merge_by_primer: bool,
 
-    /// Do not write unmatched FASTQ files (counts are still reported).
+    /// Write unmatched reads to <label>__unmatched.fastq (counts are always reported).
     #[arg(long)]
-    pub drop_unmatched: bool,
+    pub keep_unmatched: bool,
 
     /// Process at most this many reads per input file (useful for tests).
     #[arg(long, value_name = "N")]
@@ -137,10 +133,6 @@ pub struct Cli {
     /// Progress bar mode.
     #[arg(long, value_enum, default_value_t = ProgressMode::Auto)]
     pub progress: ProgressMode,
-
-    /// Disable progress bars (same as --progress never).
-    #[arg(long)]
-    pub no_progress: bool,
 
     /// Log verbosity.
     #[arg(long, value_enum, default_value_t = LogLevelArg::Info)]
@@ -169,7 +161,7 @@ pub struct Config {
     pub batch_size: usize,
     pub recursive: bool,
     pub merge_by_primer: bool,
-    pub drop_unmatched: bool,
+    pub keep_unmatched: bool,
     pub max_reads: Option<u64>,
     pub force: bool,
     pub progress: ProgressMode,
@@ -189,9 +181,11 @@ impl Cli {
         if self.out_dir.exists() && !self.out_dir.is_dir() {
             bail!("output path is not a directory: {}", self.out_dir.display());
         }
-        let min_read_q = if self.no_qc { 0.0 } else { self.min_read_q };
-        if !min_read_q.is_finite() || !(0.0..=93.0).contains(&min_read_q) {
-            bail!("--min-read-q must be between 0 and 93, got {min_read_q}");
+        if !self.min_read_q.is_finite() || !(0.0..=93.0).contains(&self.min_read_q) {
+            bail!(
+                "--min-read-q must be between 0 and 93, got {}",
+                self.min_read_q
+            );
         }
         if self.min_span == 0 || self.min_span > self.max_span {
             bail!(
@@ -232,7 +226,7 @@ impl Cli {
             normalize_orientation: !self.no_orient,
             keep_primer: self.keep_primer,
             max_edits: self.max_edits,
-            min_read_q,
+            min_read_q: self.min_read_q,
             min_inner_len: self.min_inner_len,
             min_span: self.min_span,
             max_span: self.max_span,
@@ -241,14 +235,10 @@ impl Cli {
             batch_size: self.batch_size,
             recursive: self.recursive,
             merge_by_primer: self.merge_by_primer,
-            drop_unmatched: self.drop_unmatched,
+            keep_unmatched: self.keep_unmatched,
             max_reads: self.max_reads,
             force: self.force,
-            progress: if self.no_progress {
-                ProgressMode::Never
-            } else {
-                self.progress
-            },
+            progress: self.progress,
             log_level: self.log_level.to_filter(),
             log_file: self.log_file,
         })
@@ -259,7 +249,7 @@ impl Cli {
 pub fn describe(config: &Config) -> String {
     format!(
         "orientation={}, output={}, min_read_q={}, max_edits={}, span={}..={}, min_inner={}, 
-         seed={}, workers={}, batch={}, recursive={}, merge={}, drop_unmatched={}, 
+         seed={}, workers={}, batch={}, recursive={}, merge={}, keep_unmatched={}, 
          max_reads={}",
         if config.normalize_orientation {
             "normalize(F->R)"
@@ -285,7 +275,7 @@ pub fn describe(config: &Config) -> String {
         config.batch_size,
         config.recursive,
         config.merge_by_primer,
-        config.drop_unmatched,
+        config.keep_unmatched,
         config
             .max_reads
             .map(|n| n.to_string())

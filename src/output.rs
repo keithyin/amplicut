@@ -32,20 +32,20 @@ impl FileOutputs {
         out_dir: &std::path::Path,
         label: &str,
         primer_names: &[String],
-        drop_unmatched: bool,
+        keep_unmatched: bool,
     ) -> Result<Self> {
         let safe_primers = naming::safe_primer_names(primer_names);
         let writer_paths = safe_primers
             .iter()
             .map(|name| out_dir.join(format!("{label}__{name}.fastq")))
             .collect();
-        let (unmatched, files_created) = if drop_unmatched {
-            (None, 0)
-        } else {
+        let (unmatched, files_created) = if keep_unmatched {
             let path = out_dir.join(format!("{label}__unmatched.fastq"));
             let file = File::create(&path)
                 .with_context(|| format!("cannot create output {}", path.display()))?;
             (Some(BufWriter::new(file)), 1)
+        } else {
+            (None, 0)
         };
 
         Ok(Self {
@@ -214,7 +214,7 @@ mod tests {
     fn writes_forward_and_reverse_records_with_synced_quality() {
         let dir = temp_dir("write");
         let names = vec!["P1".to_string(), "P2".to_string()];
-        let mut outputs = FileOutputs::new(&dir, "sample", &names, true).unwrap();
+        let mut outputs = FileOutputs::new(&dir, "sample", &names, false).unwrap();
 
         let forward = FastqRecord {
             name: b"r1".to_vec(),
@@ -247,7 +247,7 @@ mod tests {
     fn writes_unmatched_reads_unchanged() {
         let dir = temp_dir("unmatched");
         let names = vec!["P1".to_string()];
-        let mut outputs = FileOutputs::new(&dir, "sample", &names, false).unwrap();
+        let mut outputs = FileOutputs::new(&dir, "sample", &names, true).unwrap();
         let record = FastqRecord {
             name: b"r1".to_vec(),
             seq: b"ACGT".to_vec(),
@@ -266,7 +266,7 @@ mod tests {
     fn preserves_plus_lines_in_output() {
         let dir = temp_dir("plus");
         let names = vec!["P1".to_string()];
-        let mut outputs = FileOutputs::new(&dir, "sample", &names, true).unwrap();
+        let mut outputs = FileOutputs::new(&dir, "sample", &names, false).unwrap();
         let record = FastqRecord {
             name: b"r1".to_vec(),
             seq: b"TTACGT".to_vec(),
@@ -290,10 +290,10 @@ CDEF
     }
 
     #[test]
-    fn drop_unmatched_skips_the_file() {
+    fn keep_unmatched_false_skips_the_file() {
         let dir = temp_dir("drop");
         let names = vec!["P1".to_string()];
-        let mut outputs = FileOutputs::new(&dir, "sample", &names, true).unwrap();
+        let mut outputs = FileOutputs::new(&dir, "sample", &names, false).unwrap();
         let record = FastqRecord {
             name: b"r1".to_vec(),
             seq: b"ACGT".to_vec(),

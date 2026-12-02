@@ -79,7 +79,7 @@ pub fn run(config: &Config) -> Result<RunSummary> {
             &config.out_dir,
             &files,
             &names,
-            !config.drop_unmatched,
+            config.keep_unmatched,
         )?)
     } else {
         None
@@ -261,7 +261,7 @@ fn process_file_inner(
         &config.out_dir,
         &input.label,
         &primer_names,
-        config.drop_unmatched,
+        config.keep_unmatched,
     )?;
     let params = CutParams {
         min_span: config.min_span,

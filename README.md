@@ -17,7 +17,7 @@ Python 脚本的 Rust 重实现，目标是**更快、更可监控、更容易�
 - 默认把反向 read 反向互补成 F → R；`--no-orient` 保留 read 原方向
 - 默认只保留内段；`--keep-primer` 保留完整产物 `F + 内段 + rc(R)`
 - 精确匹配优先；可选 `--max-edits`（默认 2）做近似救援
-- `--no-qc` / `--min-read-q 0` 可关闭 QC，用于与旧版结果对齐
+- `--min-read-q 0` 可关闭 QC，用于与旧版结果对齐
 
 ---
 
@@ -43,11 +43,11 @@ Rust 1.85+（edition 2024）。依赖只有 `clap`、`console`、`indicatif`、`
   --progress auto \
   "../20261030_260202Y0006_Run0001_called_barcode_v_new_model_gapaffine/demuxed/Adaptor-barcode201-1.fastq"
 
-# 整个 demuxed 文件夹，8 个文件并行，不要 unmatched 文件
+# 整个 demuxed 文件夹，8 个文件并行（默认不写 unmatched）
 ./target/release/amplicut \
   -p "../04.SSR引物-棉花.csv" \
   -o test_output/folder_demo \
-  --workers 8 --drop-unmatched --merge-by-primer \
+  --workers 8 --merge-by-primer \
   "../20261030_260202Y0006_Run0001_called_barcode_v_new_model_gapaffine/demuxed"
 
 # 文件列表（列表里的相对路径相对列表文件所在目录解析）
@@ -57,7 +57,7 @@ Rust 1.85+（edition 2024）。依赖只有 `clap`、`console`、`indicatif`、`
 ./target/release/amplicut -p primers.tsv -o out --no-orient --keep-primer reads.fastq
 
 # 关闭 read Q 过滤（复现旧版/无 QC 结果）
-./target/release/amplicut -p primers.tsv -o out --no-qc reads.fastq
+./target/release/amplicut -p primers.tsv -o out --min-read-q 0 reads.fastq
 ```
 
 测试产出统一写在 `amplicut/test_output/`，不会改动上一级的原始数据。
@@ -133,7 +133,7 @@ PG01	Gm016	9	60	AGTTAGGGTGATCAGAAAACTGTAA	GATTGCTCCAACGTATTAAGCACTT	327-372
 <out-dir>/
   sample__PC01.fastq          每个输入 × 引物，按需创建（无命中不创建）
   sample__PC02.fastq
-  sample__unmatched.fastq     QC 通过但未切成功的 read，原样保留（--drop-unmatched 可关闭）
+  sample__unmatched.fastq     QC 通过但未切成功的 read（默认不写；--keep-unmatched 启用）
   by_primer/                  可选：把各输入的同一个引物拼在一起
     PC01.fastq
     ...
@@ -170,10 +170,9 @@ PG01	Gm016	9	60	AGTTAGGGTGATCAGAAAACTGTAA	GATTGCTCCAACGTATTAAGCACTT	327-372
 |---|---|---|
 | `-p, --primers <FILE>` | 必填 | 引物表 |
 | `-o, --out-dir <DIR>` | 必填 | 输出目录；非空需 `--force` |
-| `--keep-primer` / `--amplicon` | 关 | 保留两端引物（完整产物） |
+| `--keep-primer` | 关 | 保留两端引物（完整产物） |
 | `--no-orient` | 关 | 不把 read 归一化为 F → R |
-| `--min-read-q <Q>` | 20 | read 级 Q 阈值：`-10*log10(mean(10^(-Qbase/10)))`；低于阈值过滤 |
-| `--no-qc` | 关 | 关闭 read Q 过滤（等价 `--min-read-q 0`） |
+| `--min-read-q <Q>` | 20 | read 级 Q 阈值：`-10*log10(mean(10^(-Qbase/10)))`；低于阈值过滤，0 = 关闭 |
 | `--max-edits <N>` | 2 | 近似救援每个引物端最大编辑数；0 = 只做精确匹配 |
 | `--min-inner-len <N>` | 15 | 内段短于该值归 unmatched |
 | `--min-span <N>` / `--max-span <N>` | 50 / 800 | 产物跨度（外侧引物起点之间）范围 |
@@ -182,11 +181,10 @@ PG01	Gm016	9	60	AGTTAGGGTGATCAGAAAACTGTAA	GATTGCTCCAACGTATTAAGCACTT	327-372
 | `--batch-size <N>` | 20000 | 读/算/写每批 read 数 |
 | `--recursive` | 关 | 递归扫描目录 |
 | `--merge-by-primer` / `--merge` | 关 | 额外写 `by_primer/` 合并视图 |
-| `--drop-unmatched` | 关 | 不写 unmatched FASTQ（统计仍保留） |
+| `--keep-unmatched` | 关 | 写出 unmatched FASTQ（默认不写，统计仍保留） |
 | `--max-reads <N>` | 不限 | 每个文件最多处理 N 条（调试/抽样） |
 | `--force` | 关 | 允许写入非空输出目录 |
 | `--progress <MODE>` | auto | `auto`（仅终端绘制）/ `always`（强制绘制，含管道）/ `never` |
-| `--no-progress` | 关 | 等价于 `--progress never` |
 | `--log-level <LEVEL>` | info | error / warn / info / debug / trace |
 | `--log-file <FILE>` | 无 | 日志同时写入文件 |
 
@@ -399,8 +397,8 @@ amplicut/test_output/
 ```bash
 # 1) 修改 Cargo.toml 的 version，提交
 # 2) 打 tag 并推送（tag 必须是 v + version）
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
 在 GitHub 仓库的 **Settings → Secrets and variables → Actions** 中添加

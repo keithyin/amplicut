@@ -394,10 +394,10 @@ fn write_report_txt(
         out,
         "  {:<24}: {}",
         "Unmatched output",
-        if config.drop_unmatched {
-            "dropped"
-        } else {
+        if config.keep_unmatched {
             "written unchanged"
+        } else {
+            "dropped"
         }
     )?;
     writeln!(out)?;
@@ -763,7 +763,7 @@ fn write_manifest_json(
             "batch_size": config.batch_size,
             "recursive": config.recursive,
             "merge_by_primer": config.merge_by_primer,
-            "drop_unmatched": config.drop_unmatched,
+            "keep_unmatched": config.keep_unmatched,
             "max_reads": config.max_reads,
         },
         "totals": {
