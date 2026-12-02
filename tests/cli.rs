@@ -83,6 +83,7 @@ fn cuts_forward_and_reverse_reads_and_reports() {
         .arg("-o")
         .arg(&out)
         .arg("--keep-unmatched")
+        .arg("--trim-primer")
         .arg("--progress")
         .arg("never")
         .arg("--log-level")
@@ -146,6 +147,7 @@ fn no_orient_keeps_read_order() {
         .arg("-o")
         .arg(&out)
         .arg("--no-orient")
+        .arg("--trim-primer")
         .arg("--progress")
         .arg("never")
         .arg("--log-level")
@@ -168,7 +170,7 @@ fn no_orient_keeps_read_order() {
 }
 
 #[test]
-fn keep_primer_outputs_the_full_product() {
+fn default_output_is_the_full_product() {
     let dir = temp_dir("keepprimer");
     let primers = write_primers(&dir);
     let input = write_input(&dir);
@@ -179,7 +181,6 @@ fn keep_primer_outputs_the_full_product() {
         .arg(&primers)
         .arg("-o")
         .arg(&out)
-        .arg("--keep-primer")
         .arg("--progress")
         .arg("never")
         .arg("--log-level")

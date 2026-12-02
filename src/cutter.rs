@@ -16,7 +16,7 @@ pub struct CutParams {
     pub max_span: usize,
     pub min_inner_len: usize,
     pub max_edits: u32,
-    pub keep_primer: bool,
+    pub trim_primer: bool,
     pub normalize_orientation: bool,
     pub seed_len: usize,
 }
@@ -273,10 +273,10 @@ impl Cutter {
         if inner_len < self.params.min_inner_len {
             return Err(UnmatchedReason::InnerTooShort);
         }
-        let (output_start, output_end) = if self.params.keep_primer {
-            (product_start, product_end)
-        } else {
+        let (output_start, output_end) = if self.params.trim_primer {
             (inner_start, inner_end)
+        } else {
+            (product_start, product_end)
         };
         if output_start >= output_end || output_end > read.len() {
             return Err(UnmatchedReason::BoundaryAnomaly);
@@ -385,7 +385,7 @@ mod tests {
             max_span: 800,
             min_inner_len: 15,
             max_edits: 2,
-            keep_primer: false,
+            trim_primer: true,
             normalize_orientation: true,
             seed_len: 12,
         }
@@ -458,11 +458,11 @@ mod tests {
     }
 
     #[test]
-    fn keep_primer_outputs_the_full_product() {
+    fn default_output_is_the_full_product() {
         let insert = b"GATTACAGATTACAGATTACA";
         let read = forward_read(insert);
         let mut cutter_params = params();
-        cutter_params.keep_primer = true;
+        cutter_params.trim_primer = false;
         let mut cutter = Cutter::new(&primers(), cutter_params).unwrap();
         let Outcome::Matched(matched) = cutter.classify(&read) else {
             panic!("expected a match");
@@ -590,7 +590,7 @@ mod regression_tests {
                 max_span: 800,
                 min_inner_len: 15,
                 max_edits: 2,
-                keep_primer: false,
+                trim_primer: true,
                 normalize_orientation: true,
                 seed_len: 12,
             },

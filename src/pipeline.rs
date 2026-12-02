@@ -268,7 +268,7 @@ fn process_file_inner(
         max_span: config.max_span,
         min_inner_len: config.min_inner_len,
         max_edits: config.max_edits,
-        keep_primer: config.keep_primer,
+        trim_primer: config.trim_primer,
         normalize_orientation: config.normalize_orientation,
         seed_len: config.seed_len,
     };

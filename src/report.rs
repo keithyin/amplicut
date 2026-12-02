@@ -330,10 +330,10 @@ fn write_report_txt(
         out,
         "  {:<24}: {}",
         "Output mode",
-        if config.keep_primer {
-            "with primers (F + insert + rc(R))"
+        if config.trim_primer {
+            "insert only (primers trimmed)"
         } else {
-            "insert only (primers removed)"
+            "with primers (F + insert + rc(R))"
         }
     )?;
     writeln!(
@@ -752,7 +752,7 @@ fn write_manifest_json(
             "primer_file": config.primer_file.display().to_string(),
             "out_dir": config.out_dir.display().to_string(),
             "normalize_orientation": config.normalize_orientation,
-            "keep_primer": config.keep_primer,
+            "trim_primer": config.trim_primer,
             "min_read_q": config.min_read_q,
             "max_edits": config.max_edits,
             "min_inner_len": config.min_inner_len,

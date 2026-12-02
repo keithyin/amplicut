@@ -15,7 +15,7 @@ Python 脚本的 Rust 重实现，目标是**更快、更可监控、更容易�
 - 报告：逐文件/逐引物统计 TSV、文本报告、JSON 运行清单、内段长度/read Q 直方图
 - 默认先做 read 级 Q 过滤：base Q → 错误概率 → 求均值 → 转回 Phred（默认 Q20）
 - 默认把反向 read 反向互补成 F → R；`--no-orient` 保留 read 原方向
-- 默认只保留内段；`--keep-primer` 保留完整产物 `F + 内段 + rc(R)`
+- 默认输出完整产物 `F + 内段 + rc(R)`；`--trim-primer` 只保留内段
 - 精确匹配优先；可选 `--max-edits`（默认 2）做近似救援
 - `--min-read-q 0` 可关闭 QC，用于与旧版结果对齐
 
@@ -53,8 +53,11 @@ Rust 1.85+（edition 2024）。依赖只有 `clap`、`console`、`indicatif`、`
 # 文件列表（列表里的相对路径相对列表文件所在目录解析）
 ./target/release/amplicut -p primers.tsv -o out test_output/inputs/list.txt
 
-# 保留 read 原方向，并保留两端引物
-./target/release/amplicut -p primers.tsv -o out --no-orient --keep-primer reads.fastq
+# 保留 read 原方向（默认输出完整产物）
+./target/release/amplicut -p primers.tsv -o out --no-orient reads.fastq
+
+# 只保留内段（切掉两端引物）
+./target/release/amplicut -p primers.tsv -o out --trim-primer reads.fastq
 
 # 关闭 read Q 过滤（复现旧版/无 QC 结果）
 ./target/release/amplicut -p primers.tsv -o out --min-read-q 0 reads.fastq
@@ -151,13 +154,13 @@ PG01	Gm016	9	60	AGTTAGGGTGATCAGAAAACTGTAA	GATTGCTCCAACGTATTAAGCACTT	327-372
 | 字段 | 内容 |
 |---|---|
 | read 名 | 原样保留（不含 `@`） |
-| 序列 | 默认 `--keep-primer` 关闭：两引物之间的内段；开启：`F + 内段 + rc(R)` |
+| 序列 | 默认：`F + 内段 + rc(R)` 完整产物；`--trim-primer`：两引物之间的内段 |
 | plus 行 | 原样保留（通常是 `+`，也可以是 `+readname`） |
 | 质量 | 与序列逐碱基对应；反向 read 归一化时质量串同步反向 |
 | unmatched | 序列、质量、read 名、plus 行都保持输入原样 |
 
 - 反向 read 默认做反向互补，得到 F → R 方向；`--no-orient` 时保留 read 原方向
-  （此时输出的是 `rc(内段)`，质量也按 read 顺序）
+  （`--trim-primer` 时输出 `rc(内段)`，默认输出 read 顺序的完整产物；质量串同步按 read 顺序）
 - 每条 read 只归一个最优引物，不会在多个引物文件里重复出现
 - 默认先做 read 级 Q 过滤；未通过 QC 的 read 不进入引物匹配，也不写 unmatched
 - QC 只按 read Q 过滤，不做长度过滤；质量串保留给下游自行筛选
@@ -170,7 +173,7 @@ PG01	Gm016	9	60	AGTTAGGGTGATCAGAAAACTGTAA	GATTGCTCCAACGTATTAAGCACTT	327-372
 |---|---|---|
 | `-p, --primers <FILE>` | 必填 | 引物表 |
 | `-o, --out-dir <DIR>` | 必填 | 输出目录；非空需 `--force` |
-| `--keep-primer` | 关 | 保留两端引物（完整产物） |
+| `--trim-primer` | 关 | 只保留两引物之间的内段；默认输出完整 `F + 内段 + rc(R)` 产物 |
 | `--no-orient` | 关 | 不把 read 归一化为 F → R |
 | `--min-read-q <Q>` | 20 | read 级 Q 阈值：`-10*log10(mean(10^(-Qbase/10)))`；低于阈值过滤，0 = 关闭 |
 | `--max-edits <N>` | 2 | 近似救援每个引物端最大编辑数；0 = 只做精确匹配 |
@@ -226,7 +229,7 @@ PG01	Gm016	9	60	AGTTAGGGTGATCAGAAAACTGTAA	GATTGCTCCAACGTATTAAGCACTT	327-372
    - 内段边界取**对齐后的引物末端**，避免近似比对中的 indel 让内段整体偏移 1 bp
    - 内段 < `--min-inner-len` → `inner_too_short`；边界异常 → `boundary_anomaly`
    - 反向 read 归一化时序列反向互补、质量串同步反向
-   - 引物被 read 边界截断时，内段仍然可切；`--keep-primer` 只输出 read 中实际存在的部分
+   - 引物被 read 边界截断时，内段仍然可切；输出只包含 read 中实际存在的碱基
 
 ### 7.3 写（write）
 
@@ -270,12 +273,12 @@ QC 未通过、未命中、matched 的关系：`total_reads = qc_filtered + matc
 ## 9. 验证结果（2026-12-02，棉花数据）
 
 参考实现：`../cut_barcode_primers.py`（精确匹配 + edlib `HW, k=2` 救援）。
-下表的 9.1–9.3 使用 `--min-read-q 0` 关闭 QC，用于和旧版结果逐字节/逐计数对比；
+下表的 9.1–9.3 使用 `--min-read-q 0 --trim-primer`（关闭 QC、内段模式），用于和旧版结果逐字节/逐计数对比；
 9.4–9.5 是默认 Q20 QC 的结果。
 引物表 `../04.SSR引物-棉花.csv`，数据
 `20261030_260202Y0006_Run0001_called_barcode_v_new_model_gapaffine/demuxed/`。
 
-### 9.1 单文件精确匹配（QC off，`--min-read-q 0 --max-edits 0`）
+### 9.1 单文件精确匹配（QC off，`--min-read-q 0 --trim-primer --max-edits 0`）
 
 | 指标 | Python 参考 | Amplicut |
 |---|---:|---:|
@@ -288,7 +291,7 @@ QC 未通过、未命中、matched 的关系：`total_reads = qc_filtered + matc
 - 60 个引物的逐引物计数完全一致
 - 54 个引物输出 + unmatched 共 **55 个 FASTQ 文件逐字节相同**
 
-### 9.2 单文件近似救援（QC off，`--min-read-q 0 --max-edits 2`）
+### 9.2 单文件近似救援（QC off，`--min-read-q 0 --trim-primer --max-edits 2`）
 
 | 指标 | Python 参考 | Amplicut |
 |---|---:|---:|
@@ -298,7 +301,7 @@ QC 未通过、未命中、matched 的关系：`total_reads = qc_filtered + matc
 | rescued | 244 | 244 |
 | fwd / rev | 1,262 / 1,203 | 1,262 / 1,203 |
 
-### 9.3 整个 demuxed 文件夹（QC off，100 个 FASTQ，8 workers）
+### 9.3 整个 demuxed 文件夹（QC off，`--trim-primer`，100 个 FASTQ，8 workers）
 
 | 指标 | Python 参考 | Amplicut |
 |---|---:|---:|
@@ -368,9 +371,9 @@ amplicut/test_output/
   ref_exact/        Python 参考输出
   parity_rescue/    单文件近似救援
   folder_run/       文件夹 + 多 worker + merge + debug 日志
-  list_run/         列表 + --no-orient + --keep-primer
-  qc_run/           单文件默认 Q20 QC
-  noqc_run/         单文件 QC off
+  list_run/         列表 + --no-orient + 默认完整产物
+  qc_run/           单文件 Q20 QC（内段）
+  noqc_run/         单文件 QC off（内段）
   full_run/         整个 demuxed 文件夹 100 文件，默认 Q20
   full_run_noqc/    整个 demuxed 文件夹 100 文件，QC off
 ```
@@ -415,7 +418,7 @@ git push origin v0.2.0
 - QC 只做 read 级 Q 过滤（默认 Q20），不做长度过滤；未通过 QC 的 read 不写出（只计数）
 - 近似救援采用“每个模式取最优距离位置”的 edlib 语义；与原始 edlib 在极少数
   多个同分起点的情况下可能选择不同起点
-- `--keep-primer` 遇到引物被 read 末端截断时只输出实际存在的碱基
+- 引物被 read 末端截断时，输出只包含 read 中实际存在的碱基
 - `--force` 只覆盖同名输出，不清理输出目录里的旧文件；需要干净结果时请换新目录
 - `test_output/` 是本次验证生成的示例产物，可随时删除，不影响源码和原始数据
 

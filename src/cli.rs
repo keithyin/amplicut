@@ -70,9 +70,9 @@ pub struct Cli {
     #[arg(short = 'o', long, value_name = "DIR")]
     pub out_dir: PathBuf,
 
-    /// Keep both primers in the output (the full F+insert+rc(R) product).
+    /// Trim both primers and keep only the insert (default: full F+insert+rc(R) product).
     #[arg(long)]
-    pub keep_primer: bool,
+    pub trim_primer: bool,
 
     /// Keep reads in their original orientation instead of normalizing to F->R.
     #[arg(long = "no-orient", alias = "no-normalize-orientation")]
@@ -150,7 +150,7 @@ pub struct Config {
     pub primer_file: PathBuf,
     pub out_dir: PathBuf,
     pub normalize_orientation: bool,
-    pub keep_primer: bool,
+    pub trim_primer: bool,
     pub max_edits: u32,
     pub min_read_q: f64,
     pub min_inner_len: usize,
@@ -224,7 +224,7 @@ impl Cli {
             primer_file: self.primers,
             out_dir: self.out_dir,
             normalize_orientation: !self.no_orient,
-            keep_primer: self.keep_primer,
+            trim_primer: self.trim_primer,
             max_edits: self.max_edits,
             min_read_q: self.min_read_q,
             min_inner_len: self.min_inner_len,
@@ -256,10 +256,10 @@ pub fn describe(config: &Config) -> String {
         } else {
             "keep(original)"
         },
-        if config.keep_primer {
-            "with-primer"
-        } else {
+        if config.trim_primer {
             "inner"
+        } else {
+            "with-primer"
         },
         if config.min_read_q > 0.0 {
             format!("Q{}", config.min_read_q)
