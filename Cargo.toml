@@ -5,6 +5,13 @@ edition = "2024"
 rust-version = "1.85"
 description = "Fast, auditable primer cutting for long-read SSR FASTQ data"
 license = "MIT"
+readme = "README.md"
+repository = "https://github.com/keithyin/amplicut"
+homepage = "https://github.com/keithyin/amplicut"
+documentation = "https://docs.rs/amplicut"
+keywords = ["bioinformatics", "fastq", "ssr", "primer", "genomics"]
+categories = ["science::bioinformatics", "command-line-utilities"]
+exclude = ["test_output/**", ".github/**"]
 
 [dependencies]
 anyhow = "1.0"

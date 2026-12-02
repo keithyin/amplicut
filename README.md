@@ -375,7 +375,35 @@ amplicut/test_output/
 
 ---
 
-## 11. 限制
+## 11. GitHub Actions / 发布
+
+- **CI**（`.github/workflows/ci.yml`）：push/PR 到 `main` 时运行
+  - `cargo fmt --check`
+  - `cargo clippy --all-targets --locked -- -D warnings`
+  - 在 Ubuntu / Windows / macOS 三个平台运行 `cargo test --locked`
+  - 构建 release binary
+- **CD**（`.github/workflows/publish.yml`）：只发布到 crates.io，不创建 GitHub Release、不推送二进制
+  - 触发：push 形如 `v*` 的 tag
+  - 先校验 tag 与 `Cargo.toml` 的 `version` 一致
+  - 运行测试 + `cargo publish --dry-run --locked`
+  - 用仓库 secret `CARGO_REGISTRY_TOKEN` 执行 `cargo publish --locked`
+
+发布步骤：
+
+```bash
+# 1) 修改 Cargo.toml 的 version，提交
+# 2) 打 tag 并推送（tag 必须是 v + version）
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+在 GitHub 仓库的 **Settings → Secrets and variables → Actions** 中添加
+`CARGO_REGISTRY_TOKEN`（crates.io API token）。`cargo publish` 不会覆盖已发布版本，
+重复推送同一个 tag 会失败。
+
+---
+
+## 12. 限制
 
 - 只支持标准四行 FASTQ；不支持 gzip/bzip2（会明确报错）
 - 引物序列只支持 `A/C/G/T/N`；不支持简并碱基
@@ -389,6 +417,6 @@ amplicut/test_output/
 
 ---
 
-## 12. 名字
+## 13. 名字
 
 `Amplicut` = amplicon + cut，读作 “am-pli-cut”；命令名即 `amplicut`。
