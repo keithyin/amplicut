@@ -125,6 +125,17 @@ fn cuts_forward_and_reverse_reads_and_reports() {
 
     let report = fs::read_to_string(out.join("amplicut_report.txt")).unwrap();
     assert!(report.contains("Cutting results"));
+
+    let by_pair =
+        fs::read_to_string(out.join("amplicut_inner_length_hist_by_file_primer.tsv")).unwrap();
+    let mut by_pair_lines = by_pair.lines();
+    assert_eq!(by_pair_lines.next(), Some("file\tprimer\tinner_len\tcount"));
+    assert_eq!(by_pair_lines.next(), Some("sample\tP1\t21\t2"));
+    assert_eq!(by_pair_lines.next(), None);
+
+    let global_hist = fs::read_to_string(out.join("amplicut_inner_length_hist.tsv")).unwrap();
+    assert!(global_hist.lines().any(|line| line == "21\t2"));
+
     assert!(
         fs::read_to_string(out.join("amplicut_run.json"))
             .unwrap()

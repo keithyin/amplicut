@@ -19,6 +19,7 @@ pub struct ReportPaths {
     pub summary_tsv: PathBuf,
     pub primers_tsv: PathBuf,
     pub histogram_tsv: PathBuf,
+    pub inner_length_hist_by_pair_tsv: PathBuf,
     pub read_q_histogram_tsv: PathBuf,
     pub report_txt: PathBuf,
     pub manifest_json: PathBuf,
@@ -37,6 +38,8 @@ pub fn write_all(
         summary_tsv: out_dir.join("amplicut_summary.tsv"),
         primers_tsv: out_dir.join("amplicut_primers.tsv"),
         histogram_tsv: out_dir.join("amplicut_inner_length_hist.tsv"),
+        inner_length_hist_by_pair_tsv: out_dir
+            .join("amplicut_inner_length_hist_by_file_primer.tsv"),
         read_q_histogram_tsv: out_dir.join("amplicut_read_q_hist.tsv"),
         report_txt: out_dir.join("amplicut_report.txt"),
         manifest_json: out_dir.join("amplicut_run.json"),
@@ -46,6 +49,7 @@ pub fn write_all(
     write_summary_tsv(&paths.summary_tsv, primers, files, global)?;
     write_primers_tsv(&paths.primers_tsv, primers, global)?;
     write_histogram_tsv(&paths.histogram_tsv, global)?;
+    write_inner_length_hist_by_pair_tsv(&paths.inner_length_hist_by_pair_tsv, primers, files)?;
     write_read_q_histogram_tsv(&paths.read_q_histogram_tsv, global)?;
     write_report_txt(
         &paths.report_txt,
@@ -69,6 +73,10 @@ pub fn write_all(
     tracing::debug!("summary table: {}", paths.summary_tsv.display());
     tracing::debug!("primer table: {}", paths.primers_tsv.display());
     tracing::debug!("length histogram: {}", paths.histogram_tsv.display());
+    tracing::debug!(
+        "per-file/per-primer length histogram: {}",
+        paths.inner_length_hist_by_pair_tsv.display()
+    );
     tracing::debug!("read Q histogram: {}", paths.read_q_histogram_tsv.display());
     tracing::debug!("text report: {}", paths.report_txt.display());
     tracing::debug!("JSON manifest: {}", paths.manifest_json.display());
@@ -245,6 +253,54 @@ fn write_histogram_tsv(path: &Path, global: &GlobalStats) -> Result<()> {
             writeln!(out, ">{}\t{}", overflow - 1, count)?;
         } else {
             writeln!(out, "{bucket}\t{count}")?;
+        }
+    }
+    out.flush()?;
+    Ok(())
+}
+
+fn write_inner_length_hist_by_pair_tsv(
+    path: &Path,
+    primers: &[Primer],
+    files: &[FileStat],
+) -> Result<()> {
+    let file = File::create(path).with_context(|| {
+        format!(
+            "cannot create per-file/per-primer histogram table {}",
+            path.display()
+        )
+    })?;
+    let mut out = BufWriter::new(file);
+    writeln!(out, "file\tprimer\tinner_len\tcount")?;
+    let primer_names: Vec<String> = primers.iter().map(|primer| primer.name.clone()).collect();
+    let safe_names = naming::safe_primer_names(&primer_names);
+    for stat in files {
+        if stat.error.is_some() {
+            continue;
+        }
+        let overflow = stat
+            .primer_inner_hist
+            .first()
+            .map_or(0, |hist| hist.len() - 1);
+        for (idx, hist) in stat.primer_inner_hist.iter().enumerate() {
+            for (bucket, &count) in hist.iter().enumerate() {
+                if count == 0 {
+                    continue;
+                }
+                let len = if bucket == overflow {
+                    format!(">{}", overflow - 1)
+                } else {
+                    bucket.to_string()
+                };
+                writeln!(
+                    out,
+                    "{}\t{}\t{}\t{}",
+                    tsv_field(&stat.label),
+                    tsv_field(&safe_names[idx]),
+                    len,
+                    count
+                )?;
+            }
         }
     }
     out.flush()?;
@@ -677,6 +733,10 @@ fn write_report_txt(
     writeln!(out, "  Summary table    : amplicut_summary.tsv")?;
     writeln!(out, "  Primer table     : amplicut_primers.tsv")?;
     writeln!(out, "  Length histogram : amplicut_inner_length_hist.tsv")?;
+    writeln!(
+        out,
+        "  Length histogram (per file/primer): amplicut_inner_length_hist_by_file_primer.tsv"
+    )?;
     writeln!(out, "  Read Q histogram : amplicut_read_q_hist.tsv")?;
     writeln!(out, "  Text report      : amplicut_report.txt")?;
     writeln!(out, "  Run manifest     : amplicut_run.json")?;

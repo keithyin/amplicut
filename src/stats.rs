@@ -41,6 +41,9 @@ pub struct FileStat {
     pub inner_len_min: u32,
     pub inner_len_max: u32,
     pub inner_len_hist: Vec<u64>,
+    /// Per-primer inner-length histograms: `[primer_idx][bucket]`, same bucketing as
+    /// `inner_len_hist`.
+    pub primer_inner_hist: Vec<Vec<u64>>,
     pub reasons: [u64; REASON_COUNT],
     pub anchor_exact: u64,
     pub anchor_partial: u64,
@@ -87,6 +90,7 @@ impl FileStat {
             inner_len_min: u32::MAX,
             inner_len_max: 0,
             inner_len_hist: vec![0; hist_size],
+            primer_inner_hist: vec![vec![0; hist_size]; primer_count],
             reasons: [0; REASON_COUNT],
             anchor_exact: 0,
             anchor_partial: 0,
@@ -134,6 +138,7 @@ impl FileStat {
 
         let bucket = matched.inner_len.min(self.inner_len_hist.len() - 1);
         self.inner_len_hist[bucket] += 1;
+        self.primer_inner_hist[idx][bucket] += 1;
         self.count_anchor(matched.anchor_left);
         self.count_anchor(matched.anchor_right);
     }
