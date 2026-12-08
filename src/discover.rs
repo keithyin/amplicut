@@ -51,7 +51,7 @@ fn warn_duplicate_labels(labels: &[String]) {
     }
     for (label, count) in counts {
         if count > 1 {
-            log::warn!(
+            tracing::warn!(
                 "input label '{label}' occurs {count} times; later files get numeric suffixes"
             );
         }
@@ -91,7 +91,7 @@ fn collect(
                     add_fastq(&entry, out, seen)?;
                     fastq_found = true;
                 } else if is_gzip(&entry) {
-                    log::warn!(
+                    tracing::warn!(
                         "skipping compressed input {} (gzip is not supported)",
                         entry.display()
                     );
@@ -99,7 +99,7 @@ fn collect(
             }
         }
         if !fastq_found {
-            log::debug!("directory contains no FASTQ files: {}", path.display());
+            tracing::debug!("directory contains no FASTQ files: {}", path.display());
         }
         return Ok(());
     }
@@ -162,7 +162,7 @@ fn collect_list(
 fn add_fastq(path: &Path, out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>) -> Result<()> {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if !seen.insert(canonical) {
-        log::warn!("duplicate input ignored: {}", path.display());
+        tracing::warn!("duplicate input ignored: {}", path.display());
         return Ok(());
     }
     out.push(path.to_path_buf());

@@ -32,7 +32,7 @@ pub fn merge_by_primer(
         .collect();
     let mut summary = MergeSummary::default();
 
-    log::info!(
+    tracing::info!(
         "writing per-primer merged view for {} primers and {} files",
         safe_names.len(),
         usable.len()
@@ -50,7 +50,7 @@ pub fn merge_by_primer(
             let _ = std::fs::remove_file(&dest);
         }
         if (idx + 1) % 10 == 0 || idx + 1 == safe_names.len() {
-            log::debug!("merged {}/{} primers", idx + 1, safe_names.len());
+            tracing::debug!("merged {}/{} primers", idx + 1, safe_names.len());
         }
     }
 
@@ -67,7 +67,7 @@ pub fn merge_by_primer(
         }
     }
 
-    log::info!(
+    tracing::info!(
         "merged view: {} files, {:.2} MB",
         summary.files,
         summary.bytes as f64 / 1_000_000.0

@@ -148,7 +148,7 @@ fn parse_wide(rows: &[Vec<String>], source: &str) -> Result<Vec<Primer>> {
     for (offset, row) in rows.iter().enumerate() {
         if !looks_wide(row) {
             if !row.iter().all(|cell| cell.trim().is_empty()) {
-                log::warn!(
+                tracing::warn!(
                     "{source}: skipping row {}: expected F-name, F-seq, blank, R-name, R-seq",
                     offset + 1
                 );

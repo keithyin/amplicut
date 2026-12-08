@@ -25,14 +25,14 @@ pub enum LogLevelArg {
 }
 
 impl LogLevelArg {
-    /// Converts the CLI value into a `log` filter.
-    pub fn to_filter(self) -> log::LevelFilter {
+    /// Converts the CLI value into a `tracing` filter.
+    pub fn to_filter(self) -> tracing_subscriber::filter::LevelFilter {
         match self {
-            LogLevelArg::Error => log::LevelFilter::Error,
-            LogLevelArg::Warn => log::LevelFilter::Warn,
-            LogLevelArg::Info => log::LevelFilter::Info,
-            LogLevelArg::Debug => log::LevelFilter::Debug,
-            LogLevelArg::Trace => log::LevelFilter::Trace,
+            LogLevelArg::Error => tracing_subscriber::filter::LevelFilter::ERROR,
+            LogLevelArg::Warn => tracing_subscriber::filter::LevelFilter::WARN,
+            LogLevelArg::Info => tracing_subscriber::filter::LevelFilter::INFO,
+            LogLevelArg::Debug => tracing_subscriber::filter::LevelFilter::DEBUG,
+            LogLevelArg::Trace => tracing_subscriber::filter::LevelFilter::TRACE,
         }
     }
 }
@@ -165,7 +165,7 @@ pub struct Config {
     pub max_reads: Option<u64>,
     pub force: bool,
     pub progress: ProgressMode,
-    pub log_level: log::LevelFilter,
+    pub log_level: tracing_subscriber::filter::LevelFilter,
     pub log_file: Option<PathBuf>,
 }
 
@@ -298,7 +298,7 @@ pub fn prepare_out_dir(path: &std::path::Path, force: bool) -> Result<()> {
                     path.display()
                 );
             }
-            log::warn!(
+            tracing::warn!(
                 "writing into non-empty output directory: {}",
                 path.display()
             );

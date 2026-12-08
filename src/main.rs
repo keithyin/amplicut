@@ -37,7 +37,7 @@ fn main() -> ExitCode {
     match pipeline::run(&config) {
         Ok(summary) => {
             let seconds = summary.elapsed.as_secs_f64();
-            log::info!(
+            tracing::info!(
                 "DONE {} files, {} reads, {} QC-filtered, {} matched, {} unmatched, {} failed, \
                  {:.2}s ({:.0} reads/s)",
                 summary.files,
@@ -60,7 +60,7 @@ fn main() -> ExitCode {
             }
         }
         Err(err) => {
-            log::error!("{err:#}");
+            tracing::error!("{err:#}");
             ExitCode::FAILURE
         }
     }

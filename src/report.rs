@@ -66,12 +66,12 @@ pub fn write_all(
         &timestamp,
     )?;
 
-    log::debug!("summary table: {}", paths.summary_tsv.display());
-    log::debug!("primer table: {}", paths.primers_tsv.display());
-    log::debug!("length histogram: {}", paths.histogram_tsv.display());
-    log::debug!("read Q histogram: {}", paths.read_q_histogram_tsv.display());
-    log::debug!("text report: {}", paths.report_txt.display());
-    log::debug!("JSON manifest: {}", paths.manifest_json.display());
+    tracing::debug!("summary table: {}", paths.summary_tsv.display());
+    tracing::debug!("primer table: {}", paths.primers_tsv.display());
+    tracing::debug!("length histogram: {}", paths.histogram_tsv.display());
+    tracing::debug!("read Q histogram: {}", paths.read_q_histogram_tsv.display());
+    tracing::debug!("text report: {}", paths.report_txt.display());
+    tracing::debug!("JSON manifest: {}", paths.manifest_json.display());
     Ok(paths)
 }
 

@@ -32,7 +32,7 @@ pub struct RunSummary {
 /// Runs the three stages: discover/read, compute, and write.
 pub fn run(config: &Config) -> Result<RunSummary> {
     let started = Instant::now();
-    log::info!(
+    tracing::info!(
         "amplicut {} starting ({})",
         env!("CARGO_PKG_VERSION"),
         if cfg!(debug_assertions) {
@@ -41,17 +41,17 @@ pub fn run(config: &Config) -> Result<RunSummary> {
             "release"
         }
     );
-    log::info!("parameters: {}", cli::describe(config));
+    tracing::info!("parameters: {}", cli::describe(config));
 
     let primers = primers::load_primers(&config.primer_file)?;
-    log::info!(
+    tracing::info!(
         "primers: {} pairs, mean lengths fwd={:.1} bp rev={:.1} bp",
         primers.len(),
         mean_len(&primers, |primer| primer.forward_len()),
         mean_len(&primers, |primer| primer.reverse_len()),
     );
     for primer in &primers {
-        log::debug!(
+        tracing::debug!(
             "primer {}: F={} ({} bp), R={} ({} bp)",
             primer.name,
             primer.forward,
@@ -62,9 +62,9 @@ pub fn run(config: &Config) -> Result<RunSummary> {
     }
 
     let inputs = discover::discover_inputs(&config.inputs, config.recursive)?;
-    log::info!("inputs: {} FASTQ file(s)", inputs.len());
+    tracing::info!("inputs: {} FASTQ file(s)", inputs.len());
     for input in &inputs {
-        log::debug!("input: {} -> {}", input.path.display(), input.label);
+        tracing::debug!("input: {} -> {}", input.path.display(), input.label);
     }
     cli::prepare_out_dir(&config.out_dir, config.force)?;
 
@@ -97,8 +97,8 @@ pub fn run(config: &Config) -> Result<RunSummary> {
         merge_summary.as_ref(),
     )?;
 
-    log::info!("text report: {}", report.report_txt.display());
-    log::info!("summary table: {}", report.summary_tsv.display());
+    tracing::info!("text report: {}", report.report_txt.display());
+    tracing::info!("summary table: {}", report.summary_tsv.display());
 
     Ok(RunSummary {
         files: global.files,
@@ -130,7 +130,7 @@ fn warn_unused_primers(primers: &[Primer], global: &GlobalStats) {
         return;
     }
     let preview: Vec<&str> = unused.iter().take(20).copied().collect();
-    log::warn!(
+    tracing::warn!(
         "{} primer(s) had no reads: {}{}",
         unused.len(),
         preview.join(", "),
@@ -149,7 +149,7 @@ fn process_all(
     progress: &ProgressReporter,
 ) -> Result<Vec<FileStat>> {
     let workers = config.workers.min(inputs.len()).max(1);
-    log::info!("compute: {workers} worker(s) over {} file(s)", inputs.len());
+    tracing::info!("compute: {workers} worker(s) over {} file(s)", inputs.len());
     let next = AtomicUsize::new(0);
     let total_reads = AtomicU64::new(0);
     let (sender, receiver) = mpsc::channel::<(usize, FileStat)>();
@@ -209,11 +209,11 @@ fn process_file(
         config.max_span,
     );
     let bar = progress.worker_bar(&input.label);
-    log::info!("read {} -> label '{}'", input.path.display(), input.label);
+    tracing::info!("read {} -> label '{}'", input.path.display(), input.label);
 
     if let Err(err) = process_file_inner(input, config, primers, &mut stat, bar.as_ref()) {
         stat.error = Some(format!("{err:#}"));
-        log::error!(
+        tracing::error!(
             "{}: {}",
             input.path.display(),
             stat.error.as_deref().unwrap_or("unknown error")
@@ -228,7 +228,7 @@ fn process_file(
     progress.inc_file(completed_reads);
 
     if stat.error.is_none() {
-        log::info!(
+        tracing::info!(
             "done '{}': {} reads, {} matched ({:.2}%), {} unmatched, {} rescued, {:.0} reads/s, \
              {:.2}s",
             input.label,
@@ -293,7 +293,7 @@ fn process_file_inner(
                     stat.malformed += 1;
                     malformed_streak += 1;
                     if malformed_logged < 5 {
-                        log::warn!(
+                        tracing::warn!(
                             "{}:{} malformed FASTQ record: {}",
                             input.path.display(),
                             line,
@@ -369,17 +369,17 @@ fn process_file_inner(
     stat.output_bytes = summary.bytes_written;
 
     if stat.malformed > malformed_logged as u64 {
-        log::warn!(
+        tracing::warn!(
             "{}: {} malformed FASTQ record(s) skipped in total",
             input.path.display(),
             stat.malformed
         );
     }
     if stat.reads == 0 && stat.error.is_none() {
-        log::warn!("{}: no reads found", input.path.display());
+        tracing::warn!("{}: no reads found", input.path.display());
     }
     if stat.limited {
-        log::warn!(
+        tracing::warn!(
             "{}: stopped after {} reads (--max-reads)",
             input.path.display(),
             stat.reads
