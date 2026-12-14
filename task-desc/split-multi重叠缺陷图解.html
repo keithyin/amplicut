@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>split-multi 重叠缺陷图解</title>
+<style>
+  :root {
+    --bg: #f8f9fb;
+    --card: #ffffff;
+    --ink: #1f2430;
+    --muted: #6b7280;
+    --blue: #3b82f6;
+    --green: #10b981;
+    --orange: #f59e0b;
+    --gray: #cbd5e1;
+    --yellow: #fde047;
+    --red: #ef4444;
+    --purple: #8b5cf6;
+    --mono: "SF Mono", "JetBrains Mono", Consolas, "Courier New", monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 32px 16px 64px;
+    background: var(--bg); color: var(--ink);
+    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+    line-height: 1.65;
+  }
+  .wrap { max-width: 1060px; margin: 0 auto; }
+  h1 { font-size: 26px; margin: 8px 0 4px; }
+  .sub { color: var(--muted); font-size: 14px; margin-bottom: 24px; }
+  h2 { font-size: 19px; margin: 40px 0 12px; border-left: 4px solid var(--blue); padding-left: 10px; }
+  h3 { font-size: 15.5px; margin: 22px 0 8px; }
+  .card {
+    background: var(--card); border: 1px solid #e5e7eb; border-radius: 12px;
+    padding: 20px 22px; margin: 14px 0; box-shadow: 0 1px 3px rgba(0,0,0,.04);
+  }
+  .tldr {
+    background: #fff7ed; border: 1px solid #fed7aa; border-radius: 12px;
+    padding: 16px 20px; margin: 20px 0; font-size: 15px;
+  }
+  .tldr b { color: #c2410c; }
+  .fix {
+    background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 12px;
+    padding: 16px 20px; margin: 14px 0; font-size: 15px;
+  }
+  .fix b { color: #047857; }
+  p { margin: 8px 0; }
+  .mono { font-family: var(--mono); font-size: 13px; }
+  code {
+    font-family: var(--mono); font-size: 13px;
+    background: #eef1f6; padding: 1px 5px; border-radius: 4px;
+  }
+  /* ---------- 读段地图 ---------- */
+  .map { display: flex; width: 100%; height: 46px; border-radius: 6px; overflow: hidden;
+         border: 1px solid #d1d5db; font-size: 11px; }
+  .seg { display: flex; align-items: center; justify-content: center; color: #fff;
+         text-align: center; line-height: 1.2; white-space: nowrap; overflow: hidden; }
+  .s-filler  { background: #9ca3af; }
+  .s-r2      { background: var(--blue); }
+  .s-ins     { background: #b6c3d3; color: #24303f; }
+  .s-f2      { background: var(--green); }
+  .s-gap     { background: var(--yellow); color: #713f12; }
+  .s-r1      { background: var(--orange); }
+  .s-f1      { background: var(--green); }
+  .scale { display: flex; width: 100%; font-family: var(--mono); font-size: 10px;
+           color: var(--muted); margin-top: 3px; }
+  .scale span { position: relative; }
+  /* ---------- 输出条 ---------- */
+  .lane { margin: 10px 0 4px; }
+  .lane-label { font-size: 13px; margin-bottom: 3px; }
+  .lane-strip { display: flex; height: 30px; border-radius: 5px; overflow: hidden;
+                border: 1px solid #d1d5db; font-size: 11px; }
+  .ok    { background: #d1fae5; color: #065f46; }
+  .bad   { background: #fee2e2; color: #991b1b; background-image: repeating-linear-gradient(45deg, transparent 0 6px, rgba(239,68,68,.25) 6px 12px); }
+  .none  { background: #f3f4f6; color: #9ca3af; }
+  .ovl   { background: var(--red); color: #fff; font-weight: 600; }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12.5px; color: var(--muted); margin-top: 10px; }
+  .dot { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
+  /* ---------- 序列对齐 ---------- */
+  table.ali { border-collapse: collapse; font-family: var(--mono); font-size: 14px; margin: 10px 0; }
+  table.ali td { padding: 1px 1px; text-align: center; width: 17px; }
+  table.ali .tag { width: auto; text-align: left; font-family: inherit; padding-right: 10px;
+                   color: var(--muted); white-space: nowrap; font-size: 12px; }
+  .m  { color: #16a34a; font-weight: 600; }          /* 匹配 */
+  .x  { color: var(--red); background: #fee2e2; border-radius: 3px; font-weight: 700; } /* 错配 */
+  .u  { color: #94a3b8; }                            /* 不匹配但非重点 */
+  .rl { border-top: 3px solid var(--green); }
+  .rl2{ border-top: 3px solid var(--purple); }
+  .bor{ background: var(--yellow); border-radius: 3px; font-weight: 700; } /* 借来的碱基 */
+  .runbox { display: inline-block; border: 1.5px solid; border-radius: 6px; padding: 6px 12px;
+            margin: 6px 10px 6px 0; font-size: 13.5px; }
+  .win  { border-color: var(--green); background: #f0fdf4; }
+  .lose { border-color: #cbd5e1; background: #f8fafc; color: var(--muted); }
+  .arrow { font-size: 18px; color: var(--muted); }
+  ul.cond { margin: 6px 0; padding-left: 22px; }
+  ul.cond li { margin: 4px 0; }
+  .tagchip { display:inline-block; font-size:12px; padding:2px 8px; border-radius:99px; margin-right:6px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <h1>--split-multi 重叠缺陷图解</h1>
+  <div class="sub">案例来源：形式化验证随机差分测试 iter=621 · 164 bp 合成读段 · 修复前行为</div>
+
+  <div class="tldr">
+    <b>一句话结论：</b>第二个扩增子的引子上有一个碱基突变，程序找不到完全匹配的位置，
+    就按「最长连续相同片段」去猜位置。恰好这个引子内部自带重复片段，
+    导致「错开 8 个碱基的影子位置」比「真实位置」多匹配 1 个碱基，
+    程序于是把切点往左挪了 8 bp——多吃的部分和上一个片段的输出
+    <b>重叠了 7 个碱基</b>（同一段序列被输出两次）。
+    <b style="color:#047857">已修复：把多出的部分夹掉，两个片段都正常输出。</b>
+  </div>
+
+  <!-- ================= 1. 读段地图 ================= -->
+  <h2>1. 这条读段长什么样</h2>
+  <div class="card">
+    <p>一条合成读段，里面有两个首尾相接的扩增子（都真实存在，配对本身没有配错）：</p>
+    <div class="map">
+      <div class="seg s-filler" style="width:1%">A</div>
+      <div class="seg s-r2"  style="width:12.2%">R2 引子<br>[1,20]</div>
+      <div class="seg s-ins" style="width:24.4%">内段 40bp</div>
+      <div class="seg s-f2"  style="width:12.2%">F2 引子<br>[61,80]</div>
+      <div class="seg s-gap" style="width:0.61%">C</div>
+      <div class="seg s-r1"  style="width:12.2%">R1′(1 突变)<br>[82,101]</div>
+      <div class="seg s-ins" style="width:24.4%">内段 40bp</div>
+      <div class="seg s-f1"  style="width:12.2%">F1 引子<br>[142,161]</div>
+      <div class="seg s-filler" style="width:1.22%">CG</div>
+    </div>
+    <div class="scale" style="justify-content:space-between">
+      <span>0</span><span>20</span><span>40</span><span>60</span><span>80</span>
+      <span>100</span><span>120</span><span>140</span><span>160</span><span>164</span>
+    </div>
+    <div class="legend">
+      <span><span class="dot" style="background:var(--blue)"></span>R2 引子（精确命中）</span>
+      <span><span class="dot" style="background:var(--green)"></span>F2 / F1 引子（精确命中）</span>
+      <span><span class="dot" style="background:var(--orange)"></span>R1 引子 · 带 1 个替换（近似命中）</span>
+      <span><span class="dot" style="background:var(--yellow)"></span>两个扩增子之间的 1 个 leftover 碱基（后面会「被借走」）</span>
+      <span><span class="dot" style="background:#b6c3d3"></span>随机内段</span>
+    </div>
+  </div>
+
+  <!-- ================= 2. 两种切法 ================= -->
+  <h2>2. 切出来的片段：正确 vs 出错</h2>
+  <div class="card">
+    <div class="lane">
+      <div class="lane-label"><span class="tagchip" style="background:#d1fae5;color:#065f46">片段 A · P2 反向 · 正确</span>输出区间 = [1, 81)</div>
+      <div class="lane-strip">
+        <div class="seg none" style="width:0.61%">·</div>
+        <div class="seg ok" style="width:49.4%">1 ──────── 80（R2 + 内段 + F2）</div>
+        <div class="seg none" style="width:50%">未覆盖</div>
+      </div>
+    </div>
+    <div class="lane">
+      <div class="lane-label"><span class="tagchip" style="background:#fee2e2;color:#991b1b">片段 B · P1 反向 · 修复前</span>错误输出 = [74, 162)，本应是 [82, 162)</div>
+      <div class="lane-strip">
+        <div class="seg ovl"  style="width:43.9%">74 ── 80 ←重叠区（F2 尾部 7 个碱基）</div>
+        <div class="seg none" style="width:0.61%">81</div>
+        <div class="seg ok" style="width:55.5%">82 ──────────── 161（R1′ + 内段 + F1）</div>
+      </div>
+    </div>
+    <div class="lane">
+      <div class="lane-label"><span class="tagchip" style="background:#d1fae5;color:#065f46">片段 B · P1 反向 · 修复后</span>夹取后输出 = [81, 162)，与片段 A 无重叠，两个片段都保留</div>
+      <div class="lane-strip">
+        <div class="seg none" style="width:43.9%">0 ── 80（已由片段 A 输出）</div>
+        <div class="seg ok" style="width:56.1%">81 ──────────── 161（夹掉 74–80 的重复部分）</div>
+      </div>
+    </div>
+    <p style="margin-top:12px">片段 B 的<b style="color:var(--red)">起点 74</b> 比 R1′ 位点的真实起点 <b>82</b> 左移了 8 bp，
+    其中 [74, 81) 这 7 个碱基落在片段 A 已经输出过的范围里 —— <b>重复输出</b>。</p>
+    <div class="lane">
+      <div class="lane-label" style="color:var(--muted)">（图中 81 号碱基本身不在片段 A 的输出里，但也被影子对齐「借」去凑匹配了，见第 3 节）</div>
+    </div>
+  </div>
+
+  <!-- ================= 3. 锚定怎么选错 ================= -->
+  <h2>3. 定位是怎么选错的：11 &gt; 10</h2>
+  <div class="card">
+    <p>R1 引子序列（20 bp）：<code>TTGCAAGCTTGCAAGCTTGC</code>。
+    读段上它的真实位点带 <b>1 个替换</b>（第 11 位 G→C，下图标红）：</p>
+
+    <table class="ali">
+      <tr><td class="tag">R1 引子</td>
+        <td>T</td><td>T</td><td>G</td><td>C</td><td>A</td><td>A</td><td>G</td><td>C</td><td>T</td><td>T</td>
+        <td class="x">G</td>
+        <td>C</td><td>A</td><td>A</td><td>G</td><td>C</td><td>T</td><td>T</td><td>G</td><td>C</td></tr>
+      <tr><td class="tag">读段 [82,102)</td>
+        <td class="m">T</td><td class="m">T</td><td class="m">G</td><td class="m">C</td><td class="m">A</td><td class="m">A</td><td class="m">G</td><td class="m">C</td><td class="m">T</td><td class="m">T</td>
+        <td class="x">C</td>
+        <td class="m">C</td><td class="m">A</td><td class="m">A</td><td class="m">G</td><td class="m">C</td><td class="m">T</td><td class="m">T</td><td class="m">G</td><td class="m">C</td></tr>
+    </table>
+
+    <p>因为这个突变，<b>全长精确匹配失败</b>，定位退化为「在 ±12 bp 内找最长连续相同片段」。
+    两个候选位置对比：</p>
+
+    <div class="runbox win">✓ 被选中 · 错位对齐 d=74（比真实位置左移 8）<br>
+      连续匹配 <b style="color:var(--purple)">11 bp</b>（R1 偏移 7–17 = <code>CTTGCAAGCTT</code>）</div>
+    <div class="runbox lose">✗ 被放弃 · 真实对齐 d=82<br>
+      被突变截断，最长连续只有 <b>10 bp</b>（10 + 9 两段）</div>
+
+    <h3>影子对齐为什么能凑出 11 个？</h3>
+    <p>关键在 R1 内部自带一个 <b>10 bp 重复</b>：<code>TTGCAAGCTT</code> 在 R1 的偏移 0–9 和偏移 8–17 各出现一次。
+    错位对齐「借」了两个扩增子之间的那 1 个 leftover 碱基（<span class="mono bor">C</span>），
+    再让重复副本 2 骑到真实位点的前 10 个碱基上：</p>
+
+    <table class="ali">
+      <tr><td class="tag">R1（自身，展示重复）</td>
+        <td class="rl">T</td><td class="rl">T</td><td class="rl">G</td><td class="rl">C</td><td class="rl">A</td><td class="rl">A</td><td class="rl">G</td><td class="rl">C</td><td class="rl">T</td><td class="rl">T</td>
+        <td class="rl2">G</td><td class="rl2">C</td><td class="rl2">A</td><td class="rl2">A</td><td class="rl2">G</td><td class="rl2">C</td><td class="rl2">T</td><td class="rl2">T</td><td class="rl2" style="border-top-color:var(--purple)">G</td><td class="rl2">C</td></tr>
+      <tr><td class="tag"></td>
+        <td colspan="20" style="text-align:left; font-size:11.5px; color:var(--muted)">
+          <span style="border-top:3px solid var(--green); padding-top:1px">重复副本 1：偏移 0–9</span>
+          &nbsp;&nbsp;
+          <span style="border-top:3px solid var(--purple); padding-top:1px">重复副本 2：偏移 8–17</span>
+        </td></tr>
+      <tr><td class="tag">影子对齐 d=74 读到的</td>
+        <td class="u">T</td><td class="u">A</td><td class="u">A</td><td class="u">G</td><td class="u">G</td><td class="u">C</td><td class="u">C</td>
+        <td class="bor">C</td>
+        <td class="m">T</td><td class="m">T</td><td class="m">G</td><td class="m">C</td><td class="m">A</td><td class="m">A</td><td class="m">G</td><td class="m">C</td><td class="m">T</td><td class="m">T</td>
+        <td class="u">C</td><td class="u">C</td></tr>
+      <tr><td class="tag">读段位置</td>
+        <td class="mono" style="color:var(--muted);font-size:10px" colspan="7">74 … 80</td>
+        <td class="mono" style="color:#92400e;font-size:10px">81</td>
+        <td class="mono" style="color:var(--muted);font-size:10px" colspan="13">82 … 94</td></tr>
+    </table>
+
+    <p>影子对齐里 R1 偏移 7–17 的 <code>CTTGCAAGCTT</code> = 1 个借来的碱基 + 真实位点的前 10 个碱基。
+    真实对齐本来有 10 连续 + 突变 + 9 连续，被突变「拆短」了；
+    影子对齐绕开了突变点，反而更长。定位规则是「最长者胜」，于是选了错的。</p>
+  </div>
+
+  <!-- ================= 4. 为什么防重复检查没拦住 ================= -->
+  <h2>4. 为什么「防重复」没拦住它</h2>
+  <div class="card">
+    <p>程序切第二个片段前会检查「这段区间是否已经被切过」，但它比较的是
+    <b>引子命中的原始跨度</b> <code>[82, 161]</code> —— 与已消费的 <code>[1, 81)</code>
+    恰好相邻、不相交，检查通过。</p>
+    <p>而真正输出时用的是<b>猜出来的锚定位置</b> <code>74</code> ——
+    防重复检查不知道锚定把边界挪了 8 bp。两套坐标不一致，就是这个缝隙漏掉的。</p>
+    <p style="color:var(--muted); font-size:13.5px">顺带排除两个猜想：不是引子配对配错了地方（两个扩增子都真实存在、都正确识别）；
+    也不是自连/串联出错（自连场景在穷举验证里全部正常）。纯边界计算缺陷。</p>
+  </div>
+
+  <!-- ================= 5. 修复 ================= -->
+  <h2>5. 修复与行为</h2>
+  <div class="fix">
+    <b>修复：</b>每切出一个片段后，检查它的输出区间是否与之前片段的输出重叠；
+    重叠就把输出<b>夹取</b>到不重叠的最近边界——本例中片段 B 的起点从错误的 74
+    夹到 81，两个片段都正常输出、无重复碱基。只有当夹取不可行（新片段完整包住
+    旧片段，或夹完为空）时才按「切割失败」处理（封堵该引子对、计入
+    <code>frag_failures</code>，继续找下一个）。
+  </div>
+  <div class="card">
+    <p><b>行为说明：</b>修复后这条读段输出 <b>2 个结果</b>——片段 A = [1, 81)、
+    片段 B = [81, 162)（含 R1′ 位点、内段与 F1，仅比理想边界多保留夹取边界上的
+    少量碱基）。两个真实扩增子都不会丢。</p>
+    <h3>触发条件（三者同时满足，真实数据中罕见）</h3>
+    <ul class="cond">
+      <li>开启 <code>--split-multi</code>，且两个扩增子片段相隔 ≤ 12 bp（锚定搜索窗口）；</li>
+      <li>后一个片段的引子带替换/突变，导致全长精确定位失败、退化为模糊定位；</li>
+      <li>引子序列内部有短重复（含限制位点如 <code>AAGCTT</code> 的引物尤其典型），使错位对齐的游程反超真实对齐。</li>
+    </ul>
+    <p>重叠幅度上限 = 锚定搜索窗口（12 bp）。精确模式（无近似救援）下可证明输出 ⊆ 引子命中跨度，此缺陷不存在。</p>
+  </div>
+
+</div>
+</body>
+</html>

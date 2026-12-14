@@ -167,6 +167,18 @@ impl Cutter {
     /// `split_multi`, keeps cutting further amplicons outside the already
     /// consumed regions until none remain.
     pub fn classify(&mut self, read: &[u8]) -> Outcome {
+        self.classify_with_trace(read, None)
+    }
+
+    /// `classify` with optional recording of the consumed region of every
+    /// attempted cut, in attempt order (empty when the read was rejected
+    /// before any cut). The trace is an observation hook for the formal
+    /// verification suite; production calls pass `None`.
+    fn classify_with_trace(
+        &mut self,
+        read: &[u8],
+        mut trace: Option<&mut Vec<(usize, usize)>>,
+    ) -> Outcome {
         self.matcher.exact_hits(read, &mut self.hits);
         let mut approx_run = false;
         let exact = self.select_pair(&[]);
@@ -198,8 +210,11 @@ impl Cutter {
         let multi_pair = !self.params.split_multi && pairable > 1;
 
         match self.cut(read, &pair) {
-            Ok((mut matched, _consumed)) if !self.params.split_multi => {
+            Ok((mut matched, consumed)) if !self.params.split_multi => {
                 // Hot path: no splitting, so no allocations are needed.
+                if let Some(trace) = trace.as_deref_mut() {
+                    trace.push(consumed);
+                }
                 matched.rescued = rescued;
                 matched.multi_pair = multi_pair;
                 Outcome::Matched(matched)
@@ -218,6 +233,9 @@ impl Cutter {
                     &mut approx_run,
                     &mut truncated,
                 );
+                if let Some(trace) = trace.as_deref_mut() {
+                    *trace = consumed_regions;
+                }
                 if fragments.len() == 1 && failures == 0 {
                     let mut matched = fragments[0];
                     matched.multi_pair = multi_pair;
@@ -241,8 +259,13 @@ impl Cutter {
     /// Greedily extracts further amplicons outside `consumed_regions`.
     ///
     /// A later pair whose cut fails blocks its span instead of aborting the
-    /// read, so other fragments can still be extracted. `truncated` is set
-    /// when the `MAX_FRAGMENTS` cap stopped further extraction.
+    /// read, so other fragments can still be extracted. Approximate rescue
+    /// can shift an anchor by up to `PARTIAL_WINDOW` bases, pushing an output
+    /// outside the pair span checked by `select_pair`; such an output is
+    /// clamped to the nearest boundary of the overlapping fragment so that
+    /// both fragments are kept without duplicated bases, and is only treated
+    /// as a failure when it cannot be clamped. `truncated` is set when the
+    /// `MAX_FRAGMENTS` cap stopped further extraction.
     fn split_rest(
         &mut self,
         read: &[u8],
@@ -270,17 +293,40 @@ impl Cutter {
                 *truncated = true;
                 break;
             }
-            match self.cut(read, &pair) {
+            let cut = self.cut(read, &pair);
+            match cut {
                 Ok((mut matched, consumed)) => {
-                    matched.rescued = rescued || pair.edits > 0;
-                    fragments.push(matched);
-                    consumed_regions.push(consumed);
+                    let mut start = matched.output_start;
+                    let mut end = matched.output_end;
+                    let mut keep = true;
+                    for f in fragments.iter() {
+                        if start < f.output_end && f.output_start < end {
+                            if start >= f.output_start {
+                                // 重叠在本片段左侧：丢弃越界部分，保留右侧
+                                start = f.output_end;
+                            } else if end <= f.output_end {
+                                // 重叠在右侧：保留左侧
+                                end = f.output_start;
+                            } else {
+                                // 完整包含既有片段，无法单侧夹取
+                                keep = false;
+                                break;
+                            }
+                        }
+                    }
+                    if keep && start < end {
+                        matched.output_start = start;
+                        matched.output_end = end;
+                        matched.rescued = rescued || pair.edits > 0;
+                        fragments.push(matched);
+                        consumed_regions.push(consumed);
+                    } else if record_failure(&pair, fragments.len(), failures, consumed_regions) {
+                        *truncated = true;
+                        break;
+                    }
                 }
                 Err(_) => {
-                    *failures += 1;
-                    let (lo, hi) = pair_span(&pair);
-                    consumed_regions.push((lo, hi + 1));
-                    if fragments.len() + (*failures as usize) >= MAX_FRAGMENTS {
+                    if record_failure(&pair, fragments.len(), failures, consumed_regions) {
                         *truncated = true;
                         break;
                     }
@@ -414,6 +460,20 @@ fn pair_span(pair: &Pair) -> (usize, usize) {
         pair.left.start.min(pair.right.start),
         pair.left.end.max(pair.right.end),
     )
+}
+
+/// Records a failed cut: counts it and blocks the pair span. Returns whether
+/// the `MAX_FRAGMENTS` cap was reached.
+fn record_failure(
+    pair: &Pair,
+    fragments: usize,
+    failures: &mut u32,
+    consumed_regions: &mut Vec<(usize, usize)>,
+) -> bool {
+    *failures += 1;
+    let (lo, hi) = pair_span(pair);
+    consumed_regions.push((lo, hi + 1));
+    fragments + *failures as usize >= MAX_FRAGMENTS
 }
 
 fn is_better(candidate: &Pair, best: Option<&Pair>) -> bool {
@@ -870,3 +930,9 @@ mod regression_tests {
         }
     }
 }
+
+/// Formal verification suite for `--split-multi`: spec model, differential
+/// testing and trace invariants. See task-desc/split-multi形式化验证.md.
+#[cfg(test)]
+#[path = "cutter_formal_tests.rs"]
+mod formal_verification;
