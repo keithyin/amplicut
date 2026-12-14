@@ -1,3 +1,7 @@
+// The large `json!` literal in the report manifest needs more macro
+// expansion depth than the default limit.
+#![recursion_limit = "512"]
+
 mod cli;
 mod cutter;
 mod discover;

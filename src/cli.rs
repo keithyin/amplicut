@@ -118,6 +118,10 @@ pub struct Cli {
     #[arg(long, visible_alias = "merge")]
     pub merge_by_primer: bool,
 
+    /// Extract every amplicon found in a read instead of only the best one.
+    #[arg(long = "split-multi")]
+    pub split_multi: bool,
+
     /// Write unmatched reads to <label>__unmatched.fastq (counts are always reported).
     #[arg(long)]
     pub keep_unmatched: bool,
@@ -161,6 +165,7 @@ pub struct Config {
     pub batch_size: usize,
     pub recursive: bool,
     pub merge_by_primer: bool,
+    pub split_multi: bool,
     pub keep_unmatched: bool,
     pub max_reads: Option<u64>,
     pub force: bool,
@@ -235,6 +240,7 @@ impl Cli {
             batch_size: self.batch_size,
             recursive: self.recursive,
             merge_by_primer: self.merge_by_primer,
+            split_multi: self.split_multi,
             keep_unmatched: self.keep_unmatched,
             max_reads: self.max_reads,
             force: self.force,
@@ -249,8 +255,8 @@ impl Cli {
 pub fn describe(config: &Config) -> String {
     format!(
         "orientation={}, output={}, min_read_q={}, max_edits={}, span={}..={}, min_inner={}, 
-         seed={}, workers={}, batch={}, recursive={}, merge={}, keep_unmatched={}, 
-         max_reads={}",
+         seed={}, workers={}, batch={}, recursive={}, merge={}, split_multi={}, 
+         keep_unmatched={}, max_reads={}",
         if config.normalize_orientation {
             "normalize(F->R)"
         } else {
@@ -275,6 +281,7 @@ pub fn describe(config: &Config) -> String {
         config.batch_size,
         config.recursive,
         config.merge_by_primer,
+        config.split_multi,
         config.keep_unmatched,
         config
             .max_reads

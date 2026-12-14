@@ -8,6 +8,13 @@ use crate::primers::Primer;
 const ANCHOR_WINDOW: usize = 6;
 const PARTIAL_WINDOW: usize = 12;
 const PARTIAL_MIN_RUN: usize = 10;
+/// Safety cap on fragments extracted from one read (--split-multi).
+const MAX_FRAGMENTS: usize = 64;
+
+/// Upper bound on fragments extracted from one read.
+pub fn max_fragments() -> usize {
+    MAX_FRAGMENTS
+}
 
 /// Tuning parameters for matching and cutting.
 #[derive(Debug, Clone, Copy)]
@@ -19,6 +26,8 @@ pub struct CutParams {
     pub trim_primer: bool,
     pub normalize_orientation: bool,
     pub seed_len: usize,
+    /// Extract every amplicon found in a read instead of only the best one.
+    pub split_multi: bool,
 }
 
 /// Why a read could not be cut.
@@ -90,10 +99,21 @@ pub struct Unmatched {
 }
 
 /// Result of classifying one read.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum Outcome {
     Matched(Matched),
+    Multi(MultiMatched),
     Unmatched(Unmatched),
+}
+
+/// Several amplicon fragments extracted from one read (`--split-multi`).
+#[derive(Debug, Clone)]
+pub struct MultiMatched {
+    pub fragments: Vec<Matched>,
+    /// Pairs that were found but could not be cut (boundary/length failures).
+    pub failures: u32,
+    /// Extraction stopped early because the `MAX_FRAGMENTS` cap was reached.
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -143,16 +163,20 @@ impl Cutter {
         self.matcher.pattern_count() / 4
     }
 
-    /// Finds the best primer pair for a read and cuts it.
+    /// Finds the best primer pair for a read and cuts it. With
+    /// `split_multi`, keeps cutting further amplicons outside the already
+    /// consumed regions until none remain.
     pub fn classify(&mut self, read: &[u8]) -> Outcome {
         self.matcher.exact_hits(read, &mut self.hits);
-        let exact = self.select_pair();
+        let mut approx_run = false;
+        let exact = self.select_pair(&[]);
         let (found, rescued) = match exact {
             Some(found) => (Some(found), false),
             None if self.params.max_edits > 0 => {
                 self.matcher
                     .approximate_hits(read, self.params.max_edits, &mut self.hits);
-                let found = self.select_pair();
+                approx_run = true;
+                let found = self.select_pair(&[]);
                 let rescued = found.is_some();
                 (found, rescued)
             }
@@ -171,13 +195,40 @@ impl Cutter {
                 multi_pair: false,
             });
         };
-        let multi_pair = pairable > 1;
+        let multi_pair = !self.params.split_multi && pairable > 1;
 
         match self.cut(read, &pair) {
-            Ok(mut matched) => {
+            Ok((mut matched, _consumed)) if !self.params.split_multi => {
+                // Hot path: no splitting, so no allocations are needed.
                 matched.rescued = rescued;
                 matched.multi_pair = multi_pair;
                 Outcome::Matched(matched)
+            }
+            Ok((mut matched, consumed)) => {
+                matched.rescued = rescued;
+                let mut fragments = vec![matched];
+                let mut consumed_regions = vec![consumed];
+                let mut failures = 0_u32;
+                let mut truncated = false;
+                self.split_rest(
+                    read,
+                    &mut fragments,
+                    &mut consumed_regions,
+                    &mut failures,
+                    &mut approx_run,
+                    &mut truncated,
+                );
+                if fragments.len() == 1 && failures == 0 {
+                    let mut matched = fragments[0];
+                    matched.multi_pair = multi_pair;
+                    Outcome::Matched(matched)
+                } else {
+                    Outcome::Multi(MultiMatched {
+                        fragments,
+                        failures,
+                        truncated,
+                    })
+                }
             }
             Err(reason) => Outcome::Unmatched(Unmatched {
                 reason,
@@ -187,7 +238,58 @@ impl Cutter {
         }
     }
 
-    fn select_pair(&self) -> Option<(Pair, usize)> {
+    /// Greedily extracts further amplicons outside `consumed_regions`.
+    ///
+    /// A later pair whose cut fails blocks its span instead of aborting the
+    /// read, so other fragments can still be extracted. `truncated` is set
+    /// when the `MAX_FRAGMENTS` cap stopped further extraction.
+    fn split_rest(
+        &mut self,
+        read: &[u8],
+        fragments: &mut Vec<Matched>,
+        consumed_regions: &mut Vec<(usize, usize)>,
+        failures: &mut u32,
+        approx_run: &mut bool,
+        truncated: &mut bool,
+    ) {
+        loop {
+            let mut found = self.select_pair(consumed_regions);
+            let mut rescued = false;
+            if found.is_none() && self.params.max_edits > 0 && !*approx_run {
+                self.matcher
+                    .approximate_hits(read, self.params.max_edits, &mut self.hits);
+                *approx_run = true;
+                found = self.select_pair(consumed_regions);
+                rescued = found.is_some();
+            }
+            let Some((pair, _)) = found else {
+                break;
+            };
+            if fragments.len() >= MAX_FRAGMENTS {
+                // Only reached when another pair was actually available.
+                *truncated = true;
+                break;
+            }
+            match self.cut(read, &pair) {
+                Ok((mut matched, consumed)) => {
+                    matched.rescued = rescued || pair.edits > 0;
+                    fragments.push(matched);
+                    consumed_regions.push(consumed);
+                }
+                Err(_) => {
+                    *failures += 1;
+                    let (lo, hi) = pair_span(&pair);
+                    consumed_regions.push((lo, hi + 1));
+                    if fragments.len() + (*failures as usize) >= MAX_FRAGMENTS {
+                        *truncated = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn select_pair(&self, blocked: &[(usize, usize)]) -> Option<(Pair, usize)> {
         let mut best: Option<Pair> = None;
         let mut pairable = 0_usize;
 
@@ -220,7 +322,6 @@ impl Cutter {
                         if span < self.params.min_span || span > self.params.max_span {
                             continue;
                         }
-                        has_pair = true;
                         let candidate = Pair {
                             primer_idx,
                             orient,
@@ -230,6 +331,13 @@ impl Cutter {
                             edits: left.edits + right.edits,
                             matched_bases: left_len + right_len,
                         };
+                        if !blocked.is_empty() {
+                            let (lo, hi) = pair_span(&candidate);
+                            if blocked.iter().any(|&(b0, b1)| lo < b1 && hi >= b0) {
+                                continue;
+                            }
+                        }
+                        has_pair = true;
                         if is_better(&candidate, best.as_ref()) {
                             best = Some(candidate);
                         }
@@ -244,7 +352,7 @@ impl Cutter {
         best.map(|pair| (pair, pairable))
     }
 
-    fn cut(&self, read: &[u8], pair: &Pair) -> Result<Matched, UnmatchedReason> {
+    fn cut(&self, read: &[u8], pair: &Pair) -> Result<(Matched, (usize, usize)), UnmatchedReason> {
         let left_idx = Matcher::pattern_index(pair.primer_idx, pair.orient, Side::Left);
         let right_idx = Matcher::pattern_index(pair.primer_idx, pair.orient, Side::Right);
         let left_pattern = &self.matcher.pattern(left_idx).seq;
@@ -282,19 +390,30 @@ impl Cutter {
             return Err(UnmatchedReason::BoundaryAnomaly);
         }
 
-        Ok(Matched {
-            primer_idx: pair.primer_idx,
-            orient: pair.orient,
-            output_start,
-            output_end,
-            reverse_output: pair.orient == Orient::Reverse && self.params.normalize_orientation,
-            inner_len,
-            rescued: false,
-            multi_pair: false,
-            anchor_left,
-            anchor_right,
-        })
+        Ok((
+            Matched {
+                primer_idx: pair.primer_idx,
+                orient: pair.orient,
+                output_start,
+                output_end,
+                reverse_output: pair.orient == Orient::Reverse && self.params.normalize_orientation,
+                inner_len,
+                rescued: false,
+                multi_pair: false,
+                anchor_left,
+                anchor_right,
+            },
+            (product_start, product_end),
+        ))
     }
+}
+
+/// Inclusive span of a pair in read coordinates.
+fn pair_span(pair: &Pair) -> (usize, usize) {
+    (
+        pair.left.start.min(pair.right.start),
+        pair.left.end.max(pair.right.end),
+    )
 }
 
 fn is_better(candidate: &Pair, best: Option<&Pair>) -> bool {
@@ -388,6 +507,7 @@ mod tests {
             trim_primer: true,
             normalize_orientation: true,
             seed_len: 12,
+            split_multi: false,
         }
     }
 
@@ -485,7 +605,7 @@ mod tests {
             Outcome::Unmatched(unmatched) => {
                 assert_eq!(unmatched.reason, UnmatchedReason::InnerTooShort);
             }
-            Outcome::Matched(_) => panic!("expected a short-insert failure"),
+            Outcome::Matched(_) | Outcome::Multi(_) => panic!("expected a short-insert failure"),
         }
     }
 
@@ -501,7 +621,7 @@ mod tests {
             Outcome::Unmatched(unmatched) => {
                 assert_eq!(unmatched.reason, UnmatchedReason::BoundaryAnomaly);
             }
-            Outcome::Matched(_) => panic!("expected a boundary failure"),
+            Outcome::Matched(_) | Outcome::Multi(_) => panic!("expected a boundary failure"),
         }
     }
 
@@ -527,7 +647,7 @@ mod tests {
             Outcome::Unmatched(unmatched) => {
                 assert_eq!(unmatched.reason, UnmatchedReason::NoPrimerHits);
             }
-            Outcome::Matched(_) => panic!("expected no match"),
+            Outcome::Matched(_) | Outcome::Multi(_) => panic!("expected no match"),
         }
     }
 
@@ -541,7 +661,7 @@ mod tests {
             Outcome::Unmatched(unmatched) => {
                 assert_eq!(unmatched.reason, UnmatchedReason::NoValidPair);
             }
-            Outcome::Matched(_) => panic!("expected no valid pair"),
+            Outcome::Matched(_) | Outcome::Multi(_) => panic!("expected no valid pair"),
         }
     }
 
@@ -559,6 +679,144 @@ mod tests {
             panic!("expected a match");
         };
         assert!(matched.multi_pair);
+    }
+
+    fn split_params() -> CutParams {
+        let mut p = params();
+        p.split_multi = true;
+        p
+    }
+
+    fn two_amplicon_read(insert1: &[u8], insert2: &[u8]) -> Vec<u8> {
+        let mut read = forward_read(insert1);
+        read.extend_from_slice(b"TTTT");
+        read.extend_from_slice(b"GGCCTTAAGGCCTTAAGGCC");
+        read.extend_from_slice(insert2);
+        read.extend_from_slice(&dna::reverse_complement(b"AATTCCGGAATTCCGGAATT"));
+        read.extend_from_slice(b"AAAA");
+        read
+    }
+
+    #[test]
+    fn split_multi_extracts_both_amplicons() {
+        let insert1 = b"GATTACAGATTACAGATTACA";
+        let insert2 = b"CTGACTGACTGACTGACTGA";
+        let read = two_amplicon_read(insert1, insert2);
+        let mut cutter = Cutter::new(&primers(), split_params()).unwrap();
+        let Outcome::Multi(multi) = cutter.classify(&read) else {
+            panic!("expected a multi-fragment match");
+        };
+        assert_eq!(multi.failures, 0);
+        assert_eq!(multi.fragments.len(), 2);
+        // Greedy order is by best-pair rank (shortest span wins ties), so do
+        // not assume which amplicon comes first.
+        for fragment in &multi.fragments {
+            let expected: &[u8] = match fragment.primer_idx {
+                0 => insert1,
+                1 => insert2,
+                other => panic!("unexpected primer idx {other}"),
+            };
+            assert_eq!(&read[fragment.output_start..fragment.output_end], expected);
+        }
+    }
+
+    #[test]
+    fn split_multi_handles_tandem_copies_of_one_amplicon() {
+        let insert = b"GATTACAGATTACAGATTACA";
+        let mut read = forward_read(insert);
+        read.extend_from_slice(b"TTTT");
+        read.extend_from_slice(b"ACGTACGTACGTACGTACGT");
+        read.extend_from_slice(insert);
+        read.extend_from_slice(&dna::reverse_complement(b"TTGCAAGCTTGCAAGCTTGC"));
+        read.extend_from_slice(b"AAAA");
+        let mut cutter = Cutter::new(&primers(), split_params()).unwrap();
+        let Outcome::Multi(multi) = cutter.classify(&read) else {
+            panic!("expected a multi-fragment match");
+        };
+        assert_eq!(multi.failures, 0);
+        assert_eq!(multi.fragments.len(), 2);
+        for fragment in &multi.fragments {
+            assert_eq!(fragment.primer_idx, 0);
+            assert_eq!(&read[fragment.output_start..fragment.output_end], insert);
+        }
+    }
+
+    #[test]
+    fn split_multi_keeps_fragments_when_a_later_cut_fails() {
+        let insert1 = b"GATTACAGATTACAGATTACA";
+        let mut read = forward_read(insert1);
+        read.extend_from_slice(b"TTTT");
+        // Mutated P2 forward primer: exact pass finds no P2 pair.
+        read.extend_from_slice(b"GGCCTTAAGGACTTAAGGCC");
+        // Inner length 12 < min_inner_len 15, but span 52 >= min_span 50.
+        read.extend_from_slice(b"CTGACTGACTG");
+        read.extend_from_slice(&dna::reverse_complement(b"AATTCCGGAATTCCGGAATT"));
+        read.extend_from_slice(b"AAAA");
+        let mut cutter = Cutter::new(&primers(), split_params()).unwrap();
+        let Outcome::Multi(multi) = cutter.classify(&read) else {
+            panic!("expected a multi-fragment match");
+        };
+        assert_eq!(multi.failures, 1);
+        assert_eq!(multi.fragments.len(), 1);
+        assert!(!multi.truncated);
+        assert_eq!(multi.fragments[0].primer_idx, 0);
+        assert_eq!(
+            &read[multi.fragments[0].output_start..multi.fragments[0].output_end],
+            insert1
+        );
+    }
+
+    #[test]
+    fn split_multi_stops_at_the_fragment_cap_and_reports_truncation() {
+        let insert = b"GATTACAGATTACAGATTACA";
+        let rc_reverse = dna::reverse_complement(b"TTGCAAGCTTGCAAGCTTGC");
+        let mut read = Vec::new();
+        for _ in 0..MAX_FRAGMENTS + 1 {
+            read.extend_from_slice(b"TTTT");
+            read.extend_from_slice(b"ACGTACGTACGTACGTACGT");
+            read.extend_from_slice(insert);
+            read.extend_from_slice(&rc_reverse);
+        }
+        read.extend_from_slice(b"AAAA");
+        let mut cutter = Cutter::new(&primers(), split_params()).unwrap();
+        let Outcome::Multi(multi) = cutter.classify(&read) else {
+            panic!("expected a multi-fragment match");
+        };
+        assert_eq!(multi.failures, 0);
+        assert_eq!(multi.fragments.len(), MAX_FRAGMENTS);
+        assert!(multi.truncated);
+        for fragment in &multi.fragments {
+            assert_eq!(fragment.primer_idx, 0);
+            assert_eq!(&read[fragment.output_start..fragment.output_end], insert);
+        }
+    }
+
+    /// A P2 pair whose left and right hits sit on either side of the
+    /// already-cut P1 fragment must be rejected: its span crosses a consumed
+    /// region, so cutting it would duplicate the P1 fragment's sequence.
+    #[test]
+    fn split_multi_rejects_pairs_spanning_a_consumed_region() {
+        let insert = b"GATTACAGATTACAGATTACA";
+        let mut read = Vec::new();
+        read.extend_from_slice(b"TTTT");
+        read.extend_from_slice(b"GGCCTTAAGGCCTTAAGGCC"); // F2, before P1
+        read.extend_from_slice(b"AAA");
+        read.extend_from_slice(b"ACGTACGTACGTACGTACGT"); // F1
+        read.extend_from_slice(insert);
+        read.extend_from_slice(&dna::reverse_complement(b"TTGCAAGCTTGCAAGCTTGC"));
+        read.extend_from_slice(b"AAA");
+        read.extend_from_slice(&dna::reverse_complement(b"AATTCCGGAATTCCGGAATT")); // rcR2
+        read.extend_from_slice(b"AAAA");
+        let mut cutter = Cutter::new(&primers(), split_params()).unwrap();
+        // The P1 pair (span 61) beats the spanning P2 pair (span 107) and is
+        // cut first; the P2 pair then crosses the consumed region and must
+        // not produce a second fragment.
+        let Outcome::Matched(matched) = cutter.classify(&read) else {
+            panic!("expected a single-fragment match");
+        };
+        assert_eq!(matched.primer_idx, 0);
+        assert!(!matched.multi_pair);
+        assert_eq!(&read[matched.output_start..matched.output_end], insert);
     }
 }
 
@@ -593,6 +851,7 @@ mod regression_tests {
                 trim_primer: true,
                 normalize_orientation: true,
                 seed_len: 12,
+                split_multi: false,
             },
         )
         .unwrap();
@@ -607,6 +866,7 @@ mod regression_tests {
                 );
             }
             Outcome::Unmatched(unmatched) => panic!("expected a match, got {unmatched:?}"),
+            Outcome::Multi(_) => panic!("expected a match, got a multi-fragment outcome"),
         }
     }
 }

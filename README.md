@@ -145,6 +145,7 @@ PG01	Gm016	9	60	AGTTAGGGTGATCAGAAAACTGTAA	GATTGCTCCAACGTATTAAGCACTT	327-372
   amplicut_primers.tsv        逐引物统计（reads/fwd/rev/rescued/长度）
   amplicut_inner_length_hist.tsv  内段长度直方图
   amplicut_read_q_hist.tsv    read 级 Q 直方图（按整数 Q 分箱，>60 单独一箱）
+  amplicut_frag_count_hist.tsv    每 read 片段数直方图（--split-multi 场景）
   amplicut_report.txt         Human-readable English report（英文文本报告）
   amplicut_run.json           参数、逐文件、逐引物、总计、阶段耗时
 ```
@@ -153,7 +154,7 @@ PG01	Gm016	9	60	AGTTAGGGTGATCAGAAAACTGTAA	GATTGCTCCAACGTATTAAGCACTT	327-372
 
 | 字段 | 内容 |
 |---|---|
-| read 名 | 原样保留（不含 `@`） |
+| read 名 | 原样保留（不含 `@`）；`--split-multi` 拆出的第 i 个片段追加 `/i`（plus 行带名字时同步追加） |
 | 序列 | 默认：`F + 内段 + rc(R)` 完整产物；`--trim-primer`：两引物之间的内段 |
 | plus 行 | 原样保留（通常是 `+`，也可以是 `+readname`） |
 | 质量 | 与序列逐碱基对应；反向 read 归一化时质量串同步反向 |
@@ -161,7 +162,9 @@ PG01	Gm016	9	60	AGTTAGGGTGATCAGAAAACTGTAA	GATTGCTCCAACGTATTAAGCACTT	327-372
 
 - 反向 read 默认做反向互补，得到 F → R 方向；`--no-orient` 时保留 read 原方向
   （`--trim-primer` 时输出 `rc(内段)`，默认输出 read 顺序的完整产物；质量串同步按 read 顺序）
-- 每条 read 只归一个最优引物，不会在多个引物文件里重复出现
+- 默认每条 read 只归一个最优引物，不会在多个引物文件里重复出现；
+  `--split-multi` 时一条 read 内的多个扩增子片段会分别写入各自的引物文件
+  （片段顺序按最优对排序逐段切分，同名 read 可能出现在多个引物文件中）
 - 默认先做 read 级 Q 过滤；未通过 QC 的 read 不进入引物匹配，也不写 unmatched
 - QC 只按 read Q 过滤，不做长度过滤；质量串保留给下游自行筛选
 
@@ -184,6 +187,7 @@ PG01	Gm016	9	60	AGTTAGGGTGATCAGAAAACTGTAA	GATTGCTCCAACGTATTAAGCACTT	327-372
 | `--batch-size <N>` | 20000 | 读/算/写每批 read 数 |
 | `--recursive` | 关 | 递归扫描目录 |
 | `--merge-by-primer` / `--merge` | 关 | 额外写 `by_primer/` 合并视图 |
+| `--split-multi` | 关 | 一条 read 内含多个扩增子时全部拆出，分别写入各引物文件（记录名加 `/i` 后缀） |
 | `--keep-unmatched` | 关 | 写出 unmatched FASTQ（默认不写，统计仍保留） |
 | `--max-reads <N>` | 不限 | 每个文件最多处理 N 条（调试/抽样） |
 | `--force` | 关 | 允许写入非空输出目录 |
@@ -223,6 +227,12 @@ PG01	Gm016	9	60	AGTTAGGGTGATCAGAAAACTGTAA	GATTGCTCCAACGTATTAAGCACTT	327-372
    - 产物跨度必须在 `--min-span..=--max-span`
    - 排序键：编辑数少 → 匹配碱基多 → 跨度短
    - 同时统计该 read 能配上的引物数，>1 记为 multi-pair（嵌合/重复）
+3b. **多片段拆分**（仅 `--split-multi`）
+   - 切出最优片段后，把片段覆盖的产物区间标记为已消耗
+   - 在剩余 hit 中重复"配对选择 → 切割"，直到没有合法配对；近似救援最多补跑一次
+   - 后续片段切割失败时把该配对跨度标记为不可用并继续，已切出的片段仍然保留，
+     失败计入 `frag_failures`
+   - ≥2 个片段时 read 计入 `multi_frag_reads`，各片段分别写出（记录名加 `/i`）
 4. **切割**
    - 边界锚定：±6 bp 窗口找引物全长精确匹配；找不到时在 ±12 bp 内找
      最长精确共有段（≥10 bp）；仍找不到则用比对起点
@@ -258,6 +268,8 @@ cutter 只依赖 matcher + 参数，output/report 只依赖结果结构；I/O �
 
 QC 未通过、未命中、matched 的关系：`total_reads = qc_filtered + matched + unmatched`；
 `matched_pct` 和 4 类未命中原因的分母都是 **QC-passed**。
+`matched` 始终按 read 计数；`fragments`（拆出的片段总数）≥ `matched`，
+两者仅在未启用 `--split-multi` 时相等。
 
 未命中原因（互斥）：
 
@@ -356,7 +368,7 @@ QC 未通过、未命中、matched 的关系：`total_reads = qc_filtered + matc
 ## 10. 测试
 
 ```bash
-cargo test          # 64 个单元测试 + 6 个 CLI 集成测试
+cargo test          # 69 个单元测试 + 8 个 CLI 集成测试
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
@@ -419,6 +431,12 @@ git push origin v0.2.0
 - 近似救援采用“每个模式取最优距离位置”的 edlib 语义；与原始 edlib 在极少数
   多个同分起点的情况下可能选择不同起点
 - 引物被 read 末端截断时，输出只包含 read 中实际存在的碱基
+- `--split-multi` 按贪心顺序（编辑数少 → 匹配碱基多 → 跨度短）逐段切分，
+  不做全局最优分段；高度重叠/嵌套的扩增子按先切到的片段为准
+- `--split-multi` 的近似救援沿用"每个模式只保留最优编辑距离位置"的语义：
+  同一引物的多份串联拷贝中，带突变的拷贝可能让精确拷贝的位置被丢弃（反之亦然），
+  导致部分片段漏拆；单条 read 最多拆出 64 个片段，触顶时输出警告
+- 单条 read 的片段数直方图按 1..=10 分箱，≥10 归入最后一箱
 - `--force` 只覆盖同名输出，不清理输出目录里的旧文件；需要干净结果时请换新目录
 - `test_output/` 是本次验证生成的示例产物，可随时删除，不影响源码和原始数据
 

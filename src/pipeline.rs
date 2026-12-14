@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use indicatif::ProgressBar;
 
 use crate::cli::{self, Config};
-use crate::cutter::{CutParams, Cutter, Outcome};
+use crate::cutter::{CutParams, Cutter, Outcome, max_fragments};
 use crate::discover::{self, InputFile};
 use crate::fastq::{FastqReader, FastqRecord, ReadOutcome};
 use crate::merge;
@@ -271,12 +271,16 @@ fn process_file_inner(
         trim_primer: config.trim_primer,
         normalize_orientation: config.normalize_orientation,
         seed_len: config.seed_len,
+        split_multi: config.split_multi,
     };
     let mut cutter = Cutter::new(primers, params)?;
     let mut batch: Vec<FastqRecord> = Vec::with_capacity(config.batch_size);
     let mut outcomes: Vec<Option<Outcome>> = Vec::with_capacity(config.batch_size);
     let mut malformed_logged = 0_usize;
     let mut malformed_streak = 0_u64;
+    let mut frag_fail_logged = 0_usize;
+    let mut truncated_logged = 0_usize;
+    let mut truncated_reads = 0_usize;
 
     loop {
         let read_start = Instant::now();
@@ -338,15 +342,82 @@ fn process_file_inner(
 
         let write_start = Instant::now();
         for (record, outcome) in batch.iter().zip(outcomes.iter()) {
-            match *outcome {
+            match outcome {
                 None => {}
                 Some(Outcome::Matched(matched)) => {
-                    outputs.write_matched(record, &matched)?;
-                    stat.record_matched(&matched);
+                    outputs.write_matched(record, matched, None)?;
+                    stat.record_matched(matched.rescued, matched.multi_pair);
+                    stat.record_fragment(matched);
+                    stat.record_fragmented(1);
+                }
+                Some(Outcome::Multi(multi)) => {
+                    if multi.fragments.len() == 1 {
+                        outputs.write_matched(record, &multi.fragments[0], None)?;
+                    } else {
+                        for (index, matched) in multi.fragments.iter().enumerate() {
+                            outputs.write_matched(record, matched, Some(index + 1))?;
+                        }
+                        if tracing::enabled!(tracing::Level::DEBUG) {
+                            let fragments = multi
+                                .fragments
+                                .iter()
+                                .enumerate()
+                                .map(|(index, matched)| {
+                                    format!(
+                                        "{}/{}:{}-{}",
+                                        index + 1,
+                                        primers[matched.primer_idx].name,
+                                        matched.output_start,
+                                        matched.output_end
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            tracing::debug!(
+                                "{}: read '{}' split into {} fragments: {}",
+                                input.label,
+                                String::from_utf8_lossy(&record.name),
+                                multi.fragments.len(),
+                                fragments
+                            );
+                        }
+                    }
+                    let read_rescued = multi.fragments.iter().any(|f| f.rescued);
+                    stat.record_matched(read_rescued, multi.fragments[0].multi_pair);
+                    for matched in &multi.fragments {
+                        stat.record_fragment(matched);
+                    }
+                    stat.record_fragmented(multi.fragments.len());
+                    if multi.failures > 0 {
+                        stat.frag_failures += u64::from(multi.failures);
+                        if frag_fail_logged < 5 {
+                            tracing::warn!(
+                                "{}: read '{}' matched {} additional amplicon pair(s) that \
+                                 could not be cut",
+                                input.label,
+                                String::from_utf8_lossy(&record.name),
+                                multi.failures
+                            );
+                            frag_fail_logged += 1;
+                        }
+                    }
+                    if multi.truncated {
+                        truncated_reads += 1;
+                        if truncated_logged < 3 {
+                            tracing::warn!(
+                                "{}: read '{}' hit the {}-fragment limit; remaining amplicons \
+                                 were not extracted",
+                                input.label,
+                                String::from_utf8_lossy(&record.name),
+                                max_fragments()
+                            );
+                            truncated_logged += 1;
+                        }
+                    }
                 }
                 Some(Outcome::Unmatched(unmatched)) => {
                     outputs.write_unmatched(record)?;
-                    stat.record_unmatched(&unmatched);
+                    stat.record_unmatched(unmatched);
                 }
             }
         }
@@ -373,6 +444,29 @@ fn process_file_inner(
             "{}: {} malformed FASTQ record(s) skipped in total",
             input.path.display(),
             stat.malformed
+        );
+    }
+    if stat.frag_failures > frag_fail_logged as u64 {
+        tracing::warn!(
+            "{}: {} additional amplicon pair(s) found but not cut in total",
+            input.label,
+            stat.frag_failures
+        );
+    }
+    if stat.multi_frag_reads > 0 {
+        tracing::info!(
+            "'{}': {} read(s) contained multiple amplicons ({} fragments extracted)",
+            input.label,
+            stat.multi_frag_reads,
+            stat.fragments
+        );
+    }
+    if truncated_reads > truncated_logged {
+        tracing::warn!(
+            "{}: {} read(s) hit the {}-fragment limit in total",
+            input.label,
+            truncated_reads,
+            max_fragments()
         );
     }
     if stat.reads == 0 && stat.error.is_none() {

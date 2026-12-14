@@ -11,7 +11,7 @@ use crate::cutter::UnmatchedReason;
 use crate::merge::MergeSummary;
 use crate::naming;
 use crate::primers::Primer;
-use crate::stats::{FileStat, GlobalStats, READ_Q_HIST_MAX};
+use crate::stats::{FRAG_COUNT_HIST_MAX, FileStat, GlobalStats, READ_Q_HIST_MAX, frag_count_label};
 
 /// Paths of the report files produced for a run.
 #[derive(Debug, Clone)]
@@ -21,6 +21,7 @@ pub struct ReportPaths {
     pub histogram_tsv: PathBuf,
     pub inner_length_hist_by_pair_tsv: PathBuf,
     pub read_q_histogram_tsv: PathBuf,
+    pub frag_count_hist_tsv: PathBuf,
     pub report_txt: PathBuf,
     pub manifest_json: PathBuf,
 }
@@ -41,6 +42,7 @@ pub fn write_all(
         inner_length_hist_by_pair_tsv: out_dir
             .join("amplicut_inner_length_hist_by_file_primer.tsv"),
         read_q_histogram_tsv: out_dir.join("amplicut_read_q_hist.tsv"),
+        frag_count_hist_tsv: out_dir.join("amplicut_frag_count_hist.tsv"),
         report_txt: out_dir.join("amplicut_report.txt"),
         manifest_json: out_dir.join("amplicut_run.json"),
     };
@@ -51,6 +53,7 @@ pub fn write_all(
     write_histogram_tsv(&paths.histogram_tsv, global)?;
     write_inner_length_hist_by_pair_tsv(&paths.inner_length_hist_by_pair_tsv, primers, files)?;
     write_read_q_histogram_tsv(&paths.read_q_histogram_tsv, global)?;
+    write_frag_count_hist_tsv(&paths.frag_count_hist_tsv, files, global)?;
     write_report_txt(
         &paths.report_txt,
         config,
@@ -78,6 +81,10 @@ pub fn write_all(
         paths.inner_length_hist_by_pair_tsv.display()
     );
     tracing::debug!("read Q histogram: {}", paths.read_q_histogram_tsv.display());
+    tracing::debug!(
+        "fragments-per-read histogram: {}",
+        paths.frag_count_hist_tsv.display()
+    );
     tracing::debug!("text report: {}", paths.report_txt.display());
     tracing::debug!("JSON manifest: {}", paths.manifest_json.display());
     Ok(paths)
@@ -100,7 +107,8 @@ fn write_summary_tsv(
     )?;
     write!(
         out,
-        "	unmatched_closed	rescued	matched_rescued	multi_pair	fwd	rev	malformed	\
+        "	unmatched_closed	rescued	matched_rescued	multi_pair	fragments	multi_frag_reads	\
+         frag_failures	fwd	rev	malformed	\
          mean_inner_len	mean_read_q"
     )?;
     for reason in UnmatchedReason::ALL {
@@ -116,7 +124,7 @@ fn write_summary_tsv(
             out,
             concat!(
                 "{}	{}	{}	{}	{}	{:.3}	{}	{:.3}	{}",
-                "	{}	{}	{}	{}	{}	{}	{}	{:.3}	{:.3}"
+                "	{}	{}	{}	{}	{}	{}	{}	{}	{}	{}	{:.3}	{:.3}"
             ),
             tsv_field(&stat.label),
             tsv_field(&stat.path.display().to_string()),
@@ -132,6 +140,9 @@ fn write_summary_tsv(
             stat.rescued,
             stat.matched_rescued,
             stat.multi_pair,
+            stat.fragments,
+            stat.multi_frag_reads,
+            stat.frag_failures,
             stat.fwd,
             stat.rev,
             stat.malformed,
@@ -158,7 +169,7 @@ fn write_summary_tsv(
         out,
         concat!(
             "TOTAL	-	{}	{}	{}	{:.3}	{}	{:.3}	{}",
-            "	{}	{}	{}	{}	{}	{}	{}	{:.3}	{:.3}"
+            "	{}	{}	{}	{}	{}	{}	{}	{}	{}	{}	{:.3}	{:.3}"
         ),
         global.reads,
         global.qc_filtered,
@@ -171,6 +182,9 @@ fn write_summary_tsv(
         global.rescued,
         global.matched_rescued,
         global.multi_pair,
+        global.fragments,
+        global.multi_frag_reads,
+        global.frag_failures,
         global.fwd,
         global.rev,
         global.malformed,
@@ -302,6 +316,32 @@ fn write_inner_length_hist_by_pair_tsv(
                 )?;
             }
         }
+    }
+    out.flush()?;
+    Ok(())
+}
+
+/// Writes the fragments-per-read distribution: one row per fragment count,
+/// one column per input file plus a TOTAL column.
+fn write_frag_count_hist_tsv(path: &Path, files: &[FileStat], global: &GlobalStats) -> Result<()> {
+    let file = File::create(path).with_context(|| {
+        format!(
+            "cannot create fragments-per-read histogram {}",
+            path.display()
+        )
+    })?;
+    let mut out = BufWriter::new(file);
+    write!(out, "fragments_per_read")?;
+    for stat in files {
+        write!(out, "	{}", tsv_field(&stat.label))?;
+    }
+    writeln!(out, "	TOTAL")?;
+    for bucket in 1..=FRAG_COUNT_HIST_MAX {
+        write!(out, "{}", frag_count_label(bucket))?;
+        for stat in files {
+            write!(out, "	{}", stat.frag_count_hist[bucket])?;
+        }
+        writeln!(out, "	{}", global.frag_count_hist[bucket])?;
     }
     out.flush()?;
     Ok(())
@@ -579,6 +619,14 @@ fn write_report_txt(
     )?;
     writeln!(
         out,
+        "  {:<24}: {} total / {} multi-fragment reads / {} failed extra cuts",
+        "Fragments",
+        commas(global.fragments),
+        commas(global.multi_frag_reads),
+        commas(global.frag_failures)
+    )?;
+    writeln!(
+        out,
         "  {:<24}: exact {} / partial {} / approx {}",
         "Boundary anchors",
         commas(global.anchor_exact),
@@ -738,6 +786,7 @@ fn write_report_txt(
         "  Length histogram (per file/primer): amplicut_inner_length_hist_by_file_primer.tsv"
     )?;
     writeln!(out, "  Read Q histogram : amplicut_read_q_hist.tsv")?;
+    writeln!(out, "  Fragments histogram: amplicut_frag_count_hist.tsv")?;
     writeln!(out, "  Text report      : amplicut_report.txt")?;
     writeln!(out, "  Run manifest     : amplicut_run.json")?;
     writeln!(out, "{line}")?;
@@ -788,6 +837,9 @@ fn write_manifest_json(
                 "unmatched": stat.unmatched,
                 "rescued": stat.rescued,
                 "multi_pair": stat.multi_pair,
+                "fragments": stat.fragments,
+                "multi_frag_reads": stat.multi_frag_reads,
+                "frag_failures": stat.frag_failures,
                 "fwd": stat.fwd,
                 "rev": stat.rev,
                 "malformed": stat.malformed,
@@ -823,6 +875,7 @@ fn write_manifest_json(
             "batch_size": config.batch_size,
             "recursive": config.recursive,
             "merge_by_primer": config.merge_by_primer,
+            "split_multi": config.split_multi,
             "keep_unmatched": config.keep_unmatched,
             "max_reads": config.max_reads,
         },
@@ -844,6 +897,9 @@ fn write_manifest_json(
             "rescued": global.rescued,
             "matched_rescued": global.matched_rescued,
             "multi_pair": global.multi_pair,
+            "fragments": global.fragments,
+            "multi_frag_reads": global.multi_frag_reads,
+            "frag_failures": global.frag_failures,
             "fwd": global.fwd,
             "rev": global.rev,
             "malformed": global.malformed,

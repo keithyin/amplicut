@@ -9,6 +9,17 @@ pub const REASON_COUNT: usize = 4;
 pub const HISTOGRAM_CAP: usize = 4000;
 /// Largest read Q tracked exactly in histograms; higher values share the overflow bucket.
 pub const READ_Q_HIST_MAX: usize = 60;
+/// Largest per-read fragment count tracked exactly; higher counts share the overflow bucket.
+pub const FRAG_COUNT_HIST_MAX: usize = 10;
+
+/// Label for a fragments-per-read histogram bucket (1-based count).
+pub fn frag_count_label(bucket: usize) -> String {
+    if bucket >= FRAG_COUNT_HIST_MAX {
+        format!(">={FRAG_COUNT_HIST_MAX}")
+    } else {
+        bucket.to_string()
+    }
+}
 
 /// Accumulated counters for one input FASTQ.
 #[derive(Debug, Clone)]
@@ -27,6 +38,15 @@ pub struct FileStat {
     pub rescued: u64,
     pub matched_rescued: u64,
     pub multi_pair: u64,
+    /// Total amplicon fragments extracted (equals `matched` without --split-multi).
+    pub fragments: u64,
+    /// Reads that yielded more than one fragment.
+    pub multi_frag_reads: u64,
+    /// Primer pairs found during splitting whose cut failed.
+    pub frag_failures: u64,
+    /// Fragments-per-read histogram; bucket `i` holds reads with `i` fragments,
+    /// the last bucket holds reads with >= `FRAG_COUNT_HIST_MAX` fragments.
+    pub frag_count_hist: Vec<u64>,
     pub fwd: u64,
     pub rev: u64,
     pub malformed: u64,
@@ -76,6 +96,10 @@ impl FileStat {
             rescued: 0,
             matched_rescued: 0,
             multi_pair: 0,
+            fragments: 0,
+            multi_frag_reads: 0,
+            frag_failures: 0,
+            frag_count_hist: vec![0; FRAG_COUNT_HIST_MAX + 1],
             fwd: 0,
             rev: 0,
             malformed: 0,
@@ -106,11 +130,19 @@ impl FileStat {
         }
     }
 
-    pub fn record_matched(&mut self, matched: &Matched) {
+    /// Read-level counters for one matched read (one call per read, even when
+    /// the read was split into several fragments). `rescued` should reflect
+    /// the whole read, e.g. `fragments.iter().any(|f| f.rescued)`.
+    pub fn record_matched(&mut self, rescued: bool, multi_pair: bool) {
         self.matched += 1;
-        self.rescued += u64::from(matched.rescued);
-        self.matched_rescued += u64::from(matched.rescued);
-        self.multi_pair += u64::from(matched.multi_pair);
+        self.rescued += u64::from(rescued);
+        self.matched_rescued += u64::from(rescued);
+        self.multi_pair += u64::from(multi_pair);
+    }
+
+    /// Fragment-level counters; called once per extracted fragment.
+    pub fn record_fragment(&mut self, matched: &Matched) {
+        self.fragments += 1;
         match matched.orient {
             Orient::Forward => self.fwd += 1,
             Orient::Reverse => self.rev += 1,
@@ -141,6 +173,15 @@ impl FileStat {
         self.primer_inner_hist[idx][bucket] += 1;
         self.count_anchor(matched.anchor_left);
         self.count_anchor(matched.anchor_right);
+    }
+
+    /// Registers a read that was classified into `count` fragments.
+    pub fn record_fragmented(&mut self, count: usize) {
+        if count > 1 {
+            self.multi_frag_reads += 1;
+        }
+        let bucket = count.min(FRAG_COUNT_HIST_MAX);
+        self.frag_count_hist[bucket] += 1;
     }
 
     pub fn record_read_q(&mut self, read_q: f64) {
@@ -197,10 +238,10 @@ impl FileStat {
     }
 
     pub fn mean_inner_len(&self) -> f64 {
-        if self.matched == 0 {
+        if self.fragments == 0 {
             0.0
         } else {
-            self.inner_len_sum as f64 / self.matched as f64
+            self.inner_len_sum as f64 / self.fragments as f64
         }
     }
 
@@ -260,6 +301,10 @@ pub struct GlobalStats {
     pub rescued: u64,
     pub matched_rescued: u64,
     pub multi_pair: u64,
+    pub fragments: u64,
+    pub multi_frag_reads: u64,
+    pub frag_failures: u64,
+    pub frag_count_hist: Vec<u64>,
     pub fwd: u64,
     pub rev: u64,
     pub malformed: u64,
@@ -297,6 +342,10 @@ impl GlobalStats {
             rescued: 0,
             matched_rescued: 0,
             multi_pair: 0,
+            fragments: 0,
+            multi_frag_reads: 0,
+            frag_failures: 0,
+            frag_count_hist: vec![0; FRAG_COUNT_HIST_MAX + 1],
             fwd: 0,
             rev: 0,
             malformed: 0,
@@ -348,6 +397,14 @@ impl GlobalStats {
             stats.rescued += file.rescued;
             stats.matched_rescued += file.matched_rescued;
             stats.multi_pair += file.multi_pair;
+            stats.fragments += file.fragments;
+            stats.multi_frag_reads += file.multi_frag_reads;
+            stats.frag_failures += file.frag_failures;
+            for (bucket, count) in file.frag_count_hist.iter().enumerate() {
+                if bucket < stats.frag_count_hist.len() {
+                    stats.frag_count_hist[bucket] += count;
+                }
+            }
             stats.fwd += file.fwd;
             stats.rev += file.rev;
             stats.malformed += file.malformed;
@@ -458,15 +515,15 @@ impl GlobalStats {
     }
 
     pub fn mean_inner_len(&self) -> f64 {
-        if self.matched == 0 {
+        if self.fragments == 0 {
             0.0
         } else {
-            self.inner_len_sum as f64 / self.matched as f64
+            self.inner_len_sum as f64 / self.fragments as f64
         }
     }
 
     pub fn min_inner_len(&self) -> u32 {
-        if self.matched == 0 {
+        if self.fragments == 0 {
             0
         } else {
             self.inner_len_min
@@ -474,7 +531,7 @@ impl GlobalStats {
     }
 
     pub fn max_inner_len(&self) -> u32 {
-        if self.matched == 0 {
+        if self.fragments == 0 {
             0
         } else {
             self.inner_len_max
@@ -546,8 +603,14 @@ mod tests {
         let mut file = FileStat::new(PathBuf::from("x.fastq"), "x".to_string(), 2, 800);
         file.reads = 3;
         file.input_bases = 300;
-        file.record_matched(&matched(0, Orient::Forward, 100));
-        file.record_matched(&matched(1, Orient::Reverse, 200));
+        for matched in [
+            matched(0, Orient::Forward, 100),
+            matched(1, Orient::Reverse, 200),
+        ] {
+            file.record_matched(matched.rescued, matched.multi_pair);
+            file.record_fragment(&matched);
+        }
+        file.record_fragmented(1);
         file.record_unmatched(&Unmatched {
             reason: UnmatchedReason::NoPrimerHits,
             rescued: false,
@@ -555,6 +618,8 @@ mod tests {
         });
         assert_eq!(file.matched, 2);
         assert_eq!(file.unmatched, 1);
+        assert_eq!(file.fragments, 2);
+        assert_eq!(file.multi_frag_reads, 0);
         assert_eq!(file.fwd, 1);
         assert_eq!(file.rev, 1);
         assert_eq!(file.primer_reads, vec![1, 1]);
@@ -564,11 +629,35 @@ mod tests {
     }
 
     #[test]
+    fn fragmented_reads_are_counted_per_fragment() {
+        let mut file = FileStat::new(PathBuf::from("x.fastq"), "x".to_string(), 2, 800);
+        file.reads = 1;
+        let first = matched(0, Orient::Forward, 100);
+        let second = matched(1, Orient::Reverse, 200);
+        file.record_matched(first.rescued || second.rescued, first.multi_pair);
+        file.record_fragment(&first);
+        file.record_fragment(&second);
+        file.record_fragmented(2);
+        file.frag_failures += 1;
+        assert_eq!(file.matched, 1);
+        assert_eq!(file.fragments, 2);
+        assert_eq!(file.multi_frag_reads, 1);
+        assert_eq!(file.frag_count_hist[2], 1);
+        assert_eq!(file.frag_failures, 1);
+        assert_eq!(file.primer_reads, vec![1, 1]);
+    }
+
+    #[test]
     fn global_stats_aggregate_files() {
         let mut file = FileStat::new(PathBuf::from("x.fastq"), "x".to_string(), 1, 800);
         file.reads = 2;
-        file.record_matched(&matched(0, Orient::Forward, 100));
-        file.record_matched(&matched(0, Orient::Reverse, 200));
+        for matched in [
+            matched(0, Orient::Forward, 100),
+            matched(0, Orient::Reverse, 200),
+        ] {
+            file.record_matched(matched.rescued, matched.multi_pair);
+            file.record_fragment(&matched);
+        }
         file.output_files = 1;
         let global = GlobalStats::build(&[file], 1, 800, 2.0);
         assert_eq!(global.reads, 2);
