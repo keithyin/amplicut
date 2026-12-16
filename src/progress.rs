@@ -2,10 +2,11 @@ use std::io::IsTerminal;
 use std::time::Duration;
 
 use console::Term;
+use std::sync::{Mutex, OnceLock};
+
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 
-use crate::cli::ProgressMode;
-use crate::logging;
+use crate::config::ProgressMode;
 
 /// Owns the overall and per-worker progress bars.
 pub struct ProgressReporter {
@@ -42,7 +43,7 @@ impl ProgressReporter {
         overall.set_message("0 reads");
 
         if enabled {
-            logging::attach_progress(multi.clone());
+            attach_progress(multi.clone());
         }
 
         Self {
@@ -86,7 +87,7 @@ impl ProgressReporter {
         }
         self.overall
             .finish_with_message(format!("{total_reads} reads | {} files", self.total_files));
-        logging::detach_progress();
+        detach_progress();
     }
 }
 
@@ -111,5 +112,40 @@ mod tests {
         let short = short_label(&long);
         assert_eq!(short.chars().count(), 48);
         assert!(short.ends_with("..."));
+    }
+}
+
+static ACTIVE_PROGRESS: OnceLock<Mutex<Option<MultiProgress>>> = OnceLock::new();
+
+/// Returns the active progress group so logs can print without corrupting bars.
+#[allow(dead_code)] // used by the binary's logging module
+pub(crate) fn current_progress() -> Option<MultiProgress> {
+    ACTIVE_PROGRESS
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
+
+fn attach_progress(progress: MultiProgress) {
+    let slot = ACTIVE_PROGRESS.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(progress);
+    }
+}
+
+fn detach_progress() {
+    if let Some(slot) = ACTIVE_PROGRESS.get() {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = None;
+        }
+    }
+}
+
+/// Runs `f` while progress bars are suspended, so stderr output is not corrupted.
+pub(crate) fn with_progress_suspended<R>(f: impl FnOnce() -> R) -> R {
+    match current_progress() {
+        Some(progress) => progress.suspend(f),
+        None => f(),
     }
 }

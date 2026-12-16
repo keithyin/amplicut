@@ -3,28 +3,17 @@
 #![recursion_limit = "512"]
 
 mod cli;
-mod cutter;
-mod discover;
-mod dna;
-mod fastq;
 mod logging;
-mod matcher;
-mod merge;
-mod naming;
-mod output;
-mod pipeline;
-mod primers;
-mod progress;
-mod qc;
-mod report;
-mod stats;
 
 use std::process::ExitCode;
 
+use amplicut::pipeline;
 use clap::Parser;
 
 fn main() -> ExitCode {
     let cli = cli::Cli::parse();
+    let log_level = cli.log_level.to_filter();
+    let log_file = cli.log_file.clone();
     let config = match cli.into_config() {
         Ok(config) => config,
         Err(err) => {
@@ -33,7 +22,7 @@ fn main() -> ExitCode {
         }
     };
 
-    if let Err(err) = logging::init(config.log_level, config.log_file.as_deref()) {
+    if let Err(err) = logging::init(log_level, log_file.as_deref()) {
         eprintln!("amplicut: failed to initialize logging: {err:#}");
         return ExitCode::from(2);
     }

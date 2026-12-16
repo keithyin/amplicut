@@ -2,7 +2,10 @@ use std::cmp::Reverse;
 
 use anyhow::{Result, bail};
 
-use crate::matcher::{Hit, HitSet, Matcher, Orient, Side};
+use crate::dna;
+use crate::fastq::FastqRecord;
+use crate::matcher::{Hit, HitSet, Matcher, Side};
+pub use crate::matcher::Orient;
 use crate::primers::Primer;
 
 const ANCHOR_WINDOW: usize = 6;
@@ -88,6 +91,29 @@ pub struct Matched {
     pub multi_pair: bool,
     pub anchor_left: AnchorKind,
     pub anchor_right: AnchorKind,
+}
+
+impl Matched {
+    /// Returns the cut sequence and quality in output orientation, i.e.
+    /// reverse-complemented (with reversed quality) when `reverse_output` is
+    /// set.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `output_start..output_end` is not a valid range of both the
+    /// record's sequence and quality (as produced by [`Cutter::classify`] for
+    /// that same record).
+    pub fn extract(&self, record: &FastqRecord) -> (Vec<u8>, Vec<u8>) {
+        let seq = &record.seq[self.output_start..self.output_end];
+        let qual = &record.qual[self.output_start..self.output_end];
+        if self.reverse_output {
+            let mut oriented_qual = qual.to_vec();
+            oriented_qual.reverse();
+            (dna::reverse_complement(seq), oriented_qual)
+        } else {
+            (seq.to_vec(), qual.to_vec())
+        }
+    }
 }
 
 /// A read that was not cut.

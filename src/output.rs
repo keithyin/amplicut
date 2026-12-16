@@ -5,7 +5,6 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 
 use crate::cutter::Matched;
-use crate::dna;
 use crate::fastq::FastqRecord;
 use crate::naming;
 
@@ -19,8 +18,6 @@ pub struct OutputSummary {
 /// Reusable buffers for writing one FASTQ record.
 #[derive(Default)]
 struct RecordScratch {
-    seq: Vec<u8>,
-    qual: Vec<u8>,
     name: Vec<u8>,
     plus: Vec<u8>,
 }
@@ -84,18 +81,9 @@ impl FileOutputs {
             self.files_created += 1;
         }
 
-        let seq = &record.seq[matched.output_start..matched.output_end];
-        let qual = &record.qual[matched.output_start..matched.output_end];
+        let (seq, qual) = matched.extract(record);
         let writer = self.writers[idx].as_mut().expect("writer was just created");
-        let written = write_record(
-            writer,
-            record,
-            seq,
-            qual,
-            matched.reverse_output,
-            fragment,
-            &mut self.scratch,
-        )?;
+        let written = write_record(writer, record, &seq, &qual, fragment, &mut self.scratch)?;
         self.bytes_written += written;
         Ok(())
     }
@@ -109,7 +97,6 @@ impl FileOutputs {
             record,
             &record.seq,
             &record.qual,
-            false,
             None,
             &mut self.scratch,
         )?;
@@ -136,7 +123,6 @@ fn write_record<W: Write>(
     record: &FastqRecord,
     seq: &[u8],
     qual: &[u8],
-    reverse: bool,
     fragment: Option<usize>,
     scratch: &mut RecordScratch,
 ) -> std::io::Result<u64> {
@@ -170,22 +156,11 @@ fn write_record<W: Write>(
     writer.write_all(b"@")?;
     writer.write_all(name)?;
     writer.write_all(b"\n")?;
-    if reverse {
-        dna::reverse_complement_into(seq, &mut scratch.seq);
-        scratch.qual.clear();
-        scratch.qual.extend(qual.iter().rev());
-        writer.write_all(&scratch.seq)?;
-        writer.write_all(b"\n")?;
-        writer.write_all(plus)?;
-        writer.write_all(b"\n")?;
-        writer.write_all(&scratch.qual)?;
-    } else {
-        writer.write_all(seq)?;
-        writer.write_all(b"\n")?;
-        writer.write_all(plus)?;
-        writer.write_all(b"\n")?;
-        writer.write_all(qual)?;
-    }
+    writer.write_all(seq)?;
+    writer.write_all(b"\n")?;
+    writer.write_all(plus)?;
+    writer.write_all(b"\n")?;
+    writer.write_all(qual)?;
     writer.write_all(b"\n")?;
     Ok((name.len() + plus.len() + seq.len() + qual.len() + 6) as u64)
 }

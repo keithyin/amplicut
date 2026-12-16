@@ -1,23 +1,12 @@
 use std::fs::File;
 use std::io::{BufWriter, IsTerminal, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use indicatif::MultiProgress;
 use tracing_subscriber::fmt::time::Uptime;
 use tracing_subscriber::fmt::writer::MakeWriter;
 use tracing_subscriber::prelude::*;
-
-static PROGRESS: OnceLock<Mutex<Option<MultiProgress>>> = OnceLock::new();
-
-fn current_progress() -> Option<MultiProgress> {
-    PROGRESS
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .ok()
-        .and_then(|guard| guard.clone())
-}
 
 /// Emits formatted events to stderr, hiding progress bars while a line prints.
 struct StderrWriter;
@@ -61,10 +50,7 @@ impl Drop for StderrSink {
 
 fn emit_stderr(line: &[u8]) {
     let mut stderr = std::io::stderr().lock();
-    let _ = match current_progress() {
-        Some(progress) => progress.suspend(|| stderr.write_all(line)),
-        None => stderr.write_all(line),
-    };
+    let _ = amplicut::with_progress_suspended(|| stderr.write_all(line));
     let _ = stderr.flush();
 }
 
@@ -151,21 +137,4 @@ fn open_log_file(path: &Path) -> Result<Arc<Mutex<BufWriter<File>>>> {
     let file =
         File::create(path).with_context(|| format!("cannot create log file {}", path.display()))?;
     Ok(Arc::new(Mutex::new(BufWriter::new(file))))
-}
-
-/// Lets log lines temporarily hide progress bars while they are printed.
-pub fn attach_progress(progress: MultiProgress) {
-    let slot = PROGRESS.get_or_init(|| Mutex::new(None));
-    if let Ok(mut guard) = slot.lock() {
-        *guard = Some(progress);
-    }
-}
-
-/// Stops suspending progress bars around log lines.
-pub fn detach_progress() {
-    if let Some(slot) = PROGRESS.get() {
-        if let Ok(mut guard) = slot.lock() {
-            *guard = None;
-        }
-    }
 }

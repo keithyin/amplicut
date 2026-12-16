@@ -366,7 +366,41 @@ QC 未通过、未命中、matched 的关系：`total_reads = qc_filtered + matc
 
 ---
 
-## 10. 测试
+## 10. 作为 Rust 库使用
+
+`amplicut` 同时提供库（`lib`）和命令行程序，其他 Rust 项目可以直接依赖：
+
+```toml
+[dependencies]
+amplicut = { path = "../amplicut" }   # 或 git = "https://github.com/keithyin/amplicut"
+```
+
+两层 API：
+
+- **低层（逐 read）**：`load_primers` 或在内存中构造 `Primer`，用 `Cutter::new`
+  和 `Cutter::classify` 得到 `Outcome`；`Matched::extract` 返回已按输出方向
+  处理好的序列和质量值。不写任何文件，适合嵌进自己的 read 循环。
+- **高层（批处理）**：填好 `Config`（`Config::default()` 提供与命令行一致的默认值）
+  后调用 `amplicut::pipeline::run(&config)`，完成 FASTQ 发现、并行处理、
+  per-primer FASTQ 与报告输出，返回 `RunSummary`。
+
+```rust
+use amplicut::{Config, ProgressMode};
+
+let mut config = Config::default();
+config.inputs = vec!["reads.fastq".into()];
+config.primer_file = "primers.tsv".into();
+config.out_dir = "out".into();
+config.progress = ProgressMode::Never;
+
+let summary = amplicut::pipeline::run(&config)?;
+println!("{} reads, {} matched", summary.reads, summary.matched);
+```
+
+库只通过 `tracing` 发出事件，不会安装全局 subscriber；日志由调用方决定。
+完整 API 文档见 <https://docs.rs/amplicut>，也可运行 `cargo doc --no-deps --open` 本地查看。
+
+## 11. 测试
 
 ```bash
 cargo test          # 69 个单元测试 + 8 个 CLI 集成测试
@@ -395,7 +429,7 @@ amplicut/test_output/
 
 ---
 
-## 11. GitHub Actions / 发布
+## 12. GitHub Actions / 发布
 
 - **CI**（`.github/workflows/ci.yml`）：push/PR 到 `main` 时运行
   - `cargo fmt --check`
@@ -423,7 +457,7 @@ git push origin v0.2.0
 
 ---
 
-## 12. 限制
+## 13. 限制
 
 - 只支持标准四行 FASTQ；不支持 gzip/bzip2（会明确报错）
 - 引物序列只支持 `A/C/G/T/N`；不支持简并碱基
@@ -443,6 +477,6 @@ git push origin v0.2.0
 
 ---
 
-## 13. 名字
+## 14. 名字
 
 `Amplicut` = amplicon + cut，读作 “am-pli-cut”；命令名即 `amplicut`。

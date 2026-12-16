@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use crate::cli::Config;
+use crate::config::Config;
 use crate::cutter::UnmatchedReason;
 use crate::merge::MergeSummary;
 use crate::naming;

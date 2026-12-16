@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use indicatif::ProgressBar;
 
-use crate::cli::{self, Config};
+use crate::config::{self, Config};
 use crate::cutter::{CutParams, Cutter, Outcome, max_fragments};
 use crate::discover::{self, InputFile};
 use crate::fastq::{FastqReader, FastqRecord, ReadOutcome};
@@ -31,6 +31,7 @@ pub struct RunSummary {
 
 /// Runs the three stages: discover/read, compute, and write.
 pub fn run(config: &Config) -> Result<RunSummary> {
+    config.validate()?;
     let started = Instant::now();
     tracing::info!(
         "amplicut {} starting ({})",
@@ -41,7 +42,7 @@ pub fn run(config: &Config) -> Result<RunSummary> {
             "release"
         }
     );
-    tracing::info!("parameters: {}", cli::describe(config));
+    tracing::info!("parameters: {}", config::describe(config));
 
     let primers = primers::load_primers(&config.primer_file)?;
     tracing::info!(
@@ -66,7 +67,7 @@ pub fn run(config: &Config) -> Result<RunSummary> {
     for input in &inputs {
         tracing::debug!("input: {} -> {}", input.path.display(), input.label);
     }
-    cli::prepare_out_dir(&config.out_dir, config.force)?;
+    config::prepare_out_dir(&config.out_dir, config.force)?;
 
     let progress = ProgressReporter::new(config.progress, inputs.len());
     let files = process_all(config, &primers, &inputs, &progress)?;
