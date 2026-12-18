@@ -15,8 +15,12 @@ use super::*;
 use crate::dna;
 use std::cmp::Reverse;
 
+/// `classify` 的返回值：结果、全部尝试的消费区间轨迹、逐片段消费区间。
+type ClassifyResult = (Outcome, Vec<(usize, usize)>, Vec<(usize, usize)>);
+type ClassifyTraced = (Outcome, Vec<(usize, usize)>);
+
 /// 运行分类并记录每次尝试的消费区间（测试专用观测钩子）。
-fn classify_traced(cutter: &mut Cutter, read: &[u8]) -> (Outcome, Vec<(usize, usize)>) {
+fn classify_traced(cutter: &mut Cutter, read: &[u8]) -> ClassifyTraced {
     let mut trace = Vec::new();
     let outcome = cutter.classify_with_trace(read, Some(&mut trace));
     (outcome, trace)
@@ -458,7 +462,7 @@ impl Spec {
     }
 
     /// (S-MAIN) 主语义。返回（结果，全部尝试的消费区间轨迹，逐片段消费区间）。
-    fn classify(&self, read: &[u8]) -> (Outcome, Vec<(usize, usize)>, Vec<(usize, usize)>) {
+    fn classify(&self, read: &[u8]) -> ClassifyResult {
         let mut hits = self.exact_hits(read);
         let mut approx_run = false;
         let mut found = self.select(&hits, &[]);

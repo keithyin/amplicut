@@ -101,20 +101,6 @@ fn short_label(label: &str) -> String {
     short
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn short_label_respects_char_boundaries() {
-        assert_eq!(short_label("sample"), "sample");
-        let long = "样".repeat(60);
-        let short = short_label(&long);
-        assert_eq!(short.chars().count(), 48);
-        assert!(short.ends_with("..."));
-    }
-}
-
 static ACTIVE_PROGRESS: OnceLock<Mutex<Option<MultiProgress>>> = OnceLock::new();
 
 /// Returns the active progress group so logs can print without corrupting bars.
@@ -147,5 +133,19 @@ pub(crate) fn with_progress_suspended<R>(f: impl FnOnce() -> R) -> R {
     match current_progress() {
         Some(progress) => progress.suspend(f),
         None => f(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_label_respects_char_boundaries() {
+        assert_eq!(short_label("sample"), "sample");
+        let long = "样".repeat(60);
+        let short = short_label(&long);
+        assert_eq!(short.chars().count(), 48);
+        assert!(short.ends_with("..."));
     }
 }
