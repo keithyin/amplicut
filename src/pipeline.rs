@@ -406,7 +406,7 @@ fn process_file_inner(
                         truncated_reads += 1;
                         if truncated_logged < 3 {
                             tracing::warn!(
-                                "{}: read '{}' hit the {}-fragment limit; remaining amplicons \
+                                "{}: read '{}' hit the {}-attempt limit; remaining amplicons \
                                  were not extracted",
                                 input.label,
                                 String::from_utf8_lossy(&record.name),
@@ -456,7 +456,7 @@ fn process_file_inner(
     }
     if stat.multi_frag_reads > 0 {
         tracing::info!(
-            "'{}': {} read(s) contained multiple amplicons ({} fragments extracted)",
+            "'{}': {} read(s) contained multiple amplicons ({} fragments extracted in this file)",
             input.label,
             stat.multi_frag_reads,
             stat.fragments
@@ -464,7 +464,7 @@ fn process_file_inner(
     }
     if truncated_reads > truncated_logged {
         tracing::warn!(
-            "{}: {} read(s) hit the {}-fragment limit in total",
+            "{}: {} read(s) hit the {}-attempt limit in total",
             input.label,
             truncated_reads,
             max_fragments()

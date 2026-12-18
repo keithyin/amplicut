@@ -222,9 +222,19 @@ impl Spec {
         hits
     }
 
-    /// (S-HIT~) 近似命中：每个终点取最小编辑距离，全局只保留达到全局最优距离
-    /// 且 ≤ max_edits 的终点，再收回该终点上达到最小距离的全部起点。
+    /// (S-HIT~) 近似命中：每个终点取最小编辑距离。
+    /// `best_only = true`：全局只保留达到全局最优距离且 ≤ max_edits 的终点；
+    /// `best_only = false`（split-multi 阈值语义）：保留所有 d_end ≤ max_edits 的终点。
+    /// 再收回各终点上达到该终点最小距离的全部起点。
     fn approx_hits(&self, read: &[u8]) -> Vec<Vec<Hit>> {
+        self.approx_hits_impl(read, true)
+    }
+
+    fn approx_hits_below(&self, read: &[u8]) -> Vec<Vec<Hit>> {
+        self.approx_hits_impl(read, false)
+    }
+
+    fn approx_hits_impl(&self, read: &[u8], best_only: bool) -> Vec<Vec<Hit>> {
         let k = self.params.max_edits.min(63) as usize;
         let mut hits = vec![Vec::new(); self.patterns.len()];
         for (idx, pattern) in self.patterns.iter().enumerate() {
@@ -257,11 +267,15 @@ impl Spec {
                 }
             }
             let best = d_end.iter().copied().min().unwrap_or(usize::MAX);
-            if best == usize::MAX || best > self.params.max_edits as usize {
+            if best_only && (best == usize::MAX || best > self.params.max_edits as usize) {
                 continue;
             }
             for end in 0..read.len() {
-                if d_end[end] != best {
+                let distance = d_end[end];
+                if distance == usize::MAX || distance > self.params.max_edits as usize {
+                    continue;
+                }
+                if best_only && distance != best {
                     continue;
                 }
                 let lo = end.saturating_sub(m + k);
@@ -270,11 +284,11 @@ impl Spec {
                     if len.abs_diff(m) > k {
                         continue;
                     }
-                    if edit_distance(pattern, &read[start..=end]) == Some(best) {
+                    if edit_distance(pattern, &read[start..=end]) == Some(distance) {
                         hits[idx].push(Hit {
                             start,
                             end,
-                            edits: best as u32,
+                            edits: distance as u32,
                         });
                     }
                 }
@@ -284,10 +298,15 @@ impl Spec {
         hits
     }
 
-    /// (S-ANCHOR) 锚定：窗口内最左精确出现 → 对角线最长游程 → 近似起点。
+    /// (S-ANCHOR) 锚定：命中起点本身精确匹配 → 窗口内最左精确出现 → 对角线最长游程 → 近似起点。
     fn anchor(&self, read: &[u8], pattern: &[u8], approx_start: usize) -> (usize, AnchorKind) {
         if pattern.is_empty() {
             return (approx_start, AnchorKind::Approx);
+        }
+        if approx_start + pattern.len() <= read.len()
+            && &read[approx_start..approx_start + pattern.len()] == pattern
+        {
+            return (approx_start, AnchorKind::Exact);
         }
         let window_start = approx_start.saturating_sub(ANCHOR_WINDOW);
         let window_end = (approx_start + pattern.len() + ANCHOR_WINDOW).min(read.len());
@@ -448,6 +467,10 @@ impl Spec {
             hits = self.approx_hits(read);
             approx_run = true;
             found = self.select(&hits, &[]);
+            if found.is_none() && self.params.split_multi {
+                hits = self.approx_hits_below(read);
+                found = self.select(&hits, &[]);
+            }
             rescued = found.is_some();
         }
         let Some((pair, pairable)) = found else {
@@ -470,46 +493,72 @@ impl Spec {
 
         let mut attempts = Vec::new();
         let mut fragment_consumed = Vec::new();
-        let (mut matched, consumed) = match self.cut(read, &pair) {
-            Ok(result) => result,
-            Err(reason) => {
-                return (
-                    Outcome::Unmatched(Unmatched {
-                        reason,
-                        rescued,
-                        multi_pair,
-                    }),
-                    Vec::new(),
-                    Vec::new(),
-                );
-            }
-        };
-        attempts.push(consumed);
-        fragment_consumed.push(consumed);
+
         if !self.params.split_multi {
+            let (mut matched, consumed) = match self.cut(read, &pair) {
+                Ok(result) => result,
+                Err(reason) => {
+                    return (
+                        Outcome::Unmatched(Unmatched {
+                            reason,
+                            rescued,
+                            multi_pair,
+                        }),
+                        Vec::new(),
+                        Vec::new(),
+                    );
+                }
+            };
+            attempts.push(consumed);
+            fragment_consumed.push(consumed);
             matched.rescued = rescued;
             matched.multi_pair = multi_pair;
             return (Outcome::Matched(matched), attempts, fragment_consumed);
         }
 
-        matched.rescued = rescued;
-        let mut fragments = vec![matched];
-        let mut consumed_regions = vec![consumed];
+        let mut fragments = Vec::new();
+        let mut consumed_regions = Vec::new();
         let mut failures = 0_u32;
         let mut truncated = false;
+        let mut first_failure = None;
+        match self.cut(read, &pair) {
+            Ok((mut matched, consumed)) => {
+                matched.rescued = rescued;
+                fragments.push(matched);
+                consumed_regions.push(consumed);
+                attempts.push(consumed);
+                fragment_consumed.push(consumed);
+            }
+            Err(reason) => {
+                first_failure = Some(reason);
+                failures += 1;
+                let (lo, hi) = spec_pair_span(&pair);
+                let region = (lo, hi + 1);
+                consumed_regions.push(region);
+                attempts.push(region);
+            }
+        }
+        let mut threshold_ready = false;
         loop {
+            if approx_run && !threshold_ready && self.params.max_edits > 0 {
+                let masked = spec_mask_consumed(read, &consumed_regions);
+                hits = self.approx_hits_below(&masked);
+                threshold_ready = true;
+            }
             let mut found = self.select(&hits, &consumed_regions);
             let mut loop_rescued = false;
             if found.is_none() && self.params.max_edits > 0 && !approx_run {
-                hits = self.approx_hits(read);
+                let masked = spec_mask_consumed(read, &consumed_regions);
+                hits = self.approx_hits_below(&masked);
                 approx_run = true;
+                threshold_ready = true;
                 found = self.select(&hits, &consumed_regions);
                 loop_rescued = found.is_some();
             }
             let Some((pair, _)) = found else {
                 break;
             };
-            if fragments.len() >= MAX_FRAGMENTS {
+            if fragments.len() + failures as usize >= MAX_FRAGMENTS {
                 truncated = true;
                 break;
             }
@@ -547,10 +596,6 @@ impl Spec {
                         let region = (lo, hi + 1);
                         consumed_regions.push(region);
                         attempts.push(region);
-                        if fragments.len() + failures as usize >= MAX_FRAGMENTS {
-                            truncated = true;
-                            break;
-                        }
                     }
                 }
                 Err(_) => {
@@ -559,12 +604,19 @@ impl Spec {
                     let region = (lo, hi + 1);
                     consumed_regions.push(region);
                     attempts.push(region);
-                    if fragments.len() + failures as usize >= MAX_FRAGMENTS {
-                        truncated = true;
-                        break;
-                    }
                 }
             }
+        }
+        if fragments.is_empty() {
+            return (
+                Outcome::Unmatched(Unmatched {
+                    reason: first_failure.expect("split path made at least one cut attempt"),
+                    rescued,
+                    multi_pair,
+                }),
+                attempts,
+                fragment_consumed,
+            );
         }
         if fragments.len() == 1 && failures == 0 {
             let mut matched = fragments[0];
@@ -590,6 +642,20 @@ fn spec_pair_span(pair: &SpecPair) -> (usize, usize) {
         pair.left.start.min(pair.right.start),
         pair.left.end.max(pair.right.end),
     )
+}
+
+/// 把已消费区间替换为非 DNA 字节（0），用于 split-multi 阈值近似重算。
+fn spec_mask_consumed(read: &[u8], consumed: &[(usize, usize)]) -> Vec<u8> {
+    let mut masked = read.to_vec();
+    let n = masked.len();
+    for &(start, end) in consumed {
+        let start = start.min(n);
+        let end = end.min(n);
+        if start < end {
+            masked[start..end].fill(0);
+        }
+    }
+    masked
 }
 
 /// 全编辑距离（小规模专用）。
@@ -708,27 +774,46 @@ fn check_invariants(
 
     // S6 尝试次数与容量。
     let expected_attempts = match outcome {
-        Outcome::Matched(_) => 1,
-        Outcome::Multi(m) => m.fragments.len() + m.failures as usize,
-        Outcome::Unmatched(_) => 0,
+        Outcome::Matched(_) => Some(1),
+        Outcome::Multi(m) => Some(m.fragments.len() + m.failures as usize),
+        // Unmatched 不携带失败计数；split-multi 首次失败隔离后轨迹可含
+        // 若干失败封堵区间，仅检查其不超过尝试预算。
+        Outcome::Unmatched(_) => None,
     };
-    assert_eq!(
-        trace.len(),
-        expected_attempts,
-        "S6 attempt count mismatch ({ctx}): trace={:?} outcome={outcome:?}",
-        trace
-    );
+    match expected_attempts {
+        Some(expected) => assert_eq!(
+            trace.len(),
+            expected,
+            "S6 attempt count mismatch ({ctx}): trace={:?} outcome={outcome:?}",
+            trace
+        ),
+        None => assert!(
+            trace.len() <= max_fragments(),
+            "S6 Unmatched trace exceeds attempt budget ({ctx}): {}",
+            trace.len()
+        ),
+    }
     assert!(
         fragments.len() <= max_fragments(),
         "S6 fragment cap exceeded ({ctx}): {}",
         fragments.len()
     );
     if let Outcome::Multi(m) = outcome {
+        let attempts_used = m.fragments.len() + m.failures as usize;
+        assert!(
+            attempts_used <= max_fragments(),
+            "S6 attempt budget exceeded ({ctx}): {} fragments + {} failures",
+            m.fragments.len(),
+            m.failures
+        );
         if m.truncated {
             assert_eq!(
-                m.fragments.len(),
+                attempts_used,
                 max_fragments(),
-                "S6 truncated without reaching the cap ({ctx})"
+                "S6 truncated without reaching the attempt budget ({ctx}): \
+                 {} fragments + {} failures",
+                m.fragments.len(),
+                m.failures
             );
         }
     }
@@ -745,19 +830,19 @@ fn check_invariants(
         }
     }
 
-    // S2 包含性（精确模式）：输出区间 ⊆ 消费区间。
-    if params.max_edits == 0 {
-        assert_eq!(
-            fragments.len(),
-            fragment_consumed.len(),
-            "S2 fragment/consumed alignment mismatch ({ctx})"
+    // S2 包含性：输出区间 ⊆ 该片段自身消费区间。精确模式恒成立；近似模式在
+    // 引物长度满足 L - max_edits ≥ PARTIAL_WINDOW 时亦成立（本套件引物长 20，
+    // max_edits ≤ 2）。夹取只会缩小输出，不会破坏包含性。
+    assert_eq!(
+        fragments.len(),
+        fragment_consumed.len(),
+        "S2 fragment/consumed alignment mismatch ({ctx})"
+    );
+    for (f, &(start, end)) in fragments.iter().zip(fragment_consumed) {
+        assert!(
+            start <= f.output_start && f.output_end <= end,
+            "S2 output escapes consumed region ({ctx}): {f:?} vs {start}..{end}"
         );
-        for (f, &(start, end)) in fragments.iter().zip(fragment_consumed) {
-            assert!(
-                start <= f.output_start && f.output_end <= end,
-                "S2 output escapes consumed region ({ctx}): {f:?} vs {start}..{end}"
-            );
-        }
     }
 }
 
@@ -862,7 +947,9 @@ fn split_mode_is_compatible_with_single_mode() {
         let (spec_multi, _, _) = Spec::new(&primers, multi).classify(&read);
         assert_outcomes_equal(&multi_outcome, &spec_multi, &ctx);
 
-        // 跨模式：首片段一致（multi_pair 标志语义不同，忽略）；两者同时无片段。
+        // 跨模式：split-multi 若首片段存在，必须与单模式片段一致；单模式
+        // 因首次切割失败返回 Unmatched 时，split-multi 可跳过该失败并提取
+        // 读段上其它扩增子（首次失败隔离），这是唯一允许的 (None, Some) 情形。
         let single_fragments = fragments_of(&single_outcome);
         let multi_fragments = fragments_of(&multi_outcome);
         match (single_fragments.first(), multi_fragments.first()) {
@@ -873,7 +960,25 @@ fn split_mode_is_compatible_with_single_mode() {
                 );
             }
             (None, None) => {}
-            _ => panic!("S9 fragment presence differs between modes ({ctx})"),
+            (None, Some(_)) => {
+                let failed_cut = matches!(
+                    single_outcome,
+                    Outcome::Unmatched(Unmatched {
+                        reason: UnmatchedReason::BoundaryAnomaly
+                            | UnmatchedReason::InnerTooShort
+                            | UnmatchedReason::NoValidPair,
+                        ..
+                    })
+                );
+                assert!(
+                    failed_cut,
+                    "S9 single mode had no fragment without a cut failure or approx miss ({ctx}): \
+                     {single_outcome:?}"
+                );
+            }
+            (Some(_), None) => {
+                panic!("S9 split mode lost the single-mode first fragment ({ctx})")
+            }
         }
     }
 }
@@ -1236,3 +1341,372 @@ fn overlapping_anchor_output_is_clamped_and_both_fragments_kept() {
     }
 }
 
+/// 形式化验证补强：容量上限是"切割尝试预算"（片段数 + 失败次数），
+/// 且 truncated 仅在预算耗尽且仍存在可配对候选时为真。
+#[test]
+fn attempt_budget_with_failures_is_consistent() {
+    let primers = panel();
+    let params = CutParams {
+        min_span: 50,
+        max_span: 800,
+        min_inner_len: 15,
+        max_edits: 1,
+        trim_primer: true,
+        normalize_orientation: true,
+        seed_len: 12,
+        split_multi: true,
+    };
+    let valid_p1 = fwd_amplicon(F1, R1, &cycle_seq(21));
+    // P2 forward primer with one substitution; insert 12 bp => span 52 >= 50,
+    // but inner 12 < 15, so the pair is found and the cut fails InnerTooShort.
+    let mut short_p2 = fwd_amplicon(F2, R2, &cycle_seq(12));
+    short_p2[10] = b'A';
+    assert!(edit_distance(F2, &short_p2[..20]) == Some(1));
+
+    // 1 valid fragment + 63 failing pairs = budget 64, exhausted exactly at
+    // the last failing attempt, so no pair remains: not truncated.
+    let mut read = b"TT".to_vec();
+    read.extend_from_slice(&valid_p1);
+    for _ in 0..63 {
+        read.extend_from_slice(b"TTTT");
+        read.extend_from_slice(&short_p2);
+    }
+    read.extend_from_slice(b"AA");
+    let mut cutter = Cutter::new(&primers, params).unwrap();
+    let (outcome, trace) = classify_traced(&mut cutter, &read);
+    match &outcome {
+        Outcome::Multi(m) => {
+            assert_eq!(m.fragments.len(), 1);
+            assert_eq!(m.failures, 63);
+            assert!(
+                !m.truncated,
+                "budget exhausted with no pair left is not truncation"
+            );
+            assert_eq!(trace.len(), 64);
+        }
+        other => panic!("expected Multi, got {other:?}"),
+    }
+
+    // 1 valid fragment + 64 failing pairs: the 64th pair is still available
+    // when the budget is reached, so truncated is set with only 1 fragment.
+    let mut read = b"TT".to_vec();
+    read.extend_from_slice(&valid_p1);
+    for _ in 0..64 {
+        read.extend_from_slice(b"TTTT");
+        read.extend_from_slice(&short_p2);
+    }
+    read.extend_from_slice(b"AA");
+    let mut cutter = Cutter::new(&primers, params).unwrap();
+    let (outcome, trace) = classify_traced(&mut cutter, &read);
+    match &outcome {
+        Outcome::Multi(m) => {
+            assert_eq!(m.fragments.len(), 1);
+            assert_eq!(m.failures, 63);
+            assert!(
+                m.truncated,
+                "an available pair was blocked by the attempt budget"
+            );
+            assert_eq!(trace.len(), 64);
+        }
+        other => panic!("expected Multi, got {other:?}"),
+    }
+
+    // 63 valid fragments + 1 failing pair: budget exhausted exactly at the
+    // failing attempt, no pair remains => truncated is false.
+    let mut read = b"TT".to_vec();
+    for i in 0..63 {
+        if i > 0 {
+            read.extend_from_slice(b"TTTT");
+        }
+        read.extend_from_slice(&valid_p1);
+    }
+    read.extend_from_slice(b"TTTT");
+    read.extend_from_slice(&short_p2);
+    read.extend_from_slice(b"AA");
+    let mut cutter = Cutter::new(&primers, params).unwrap();
+    let (outcome, trace) = classify_traced(&mut cutter, &read);
+    match &outcome {
+        Outcome::Multi(m) => {
+            assert_eq!(m.fragments.len(), 63);
+            assert_eq!(m.failures, 1);
+            assert!(!m.truncated);
+            assert_eq!(trace.len(), 64);
+        }
+        other => panic!("expected Multi, got {other:?}"),
+    }
+}
+
+/// 回归测试：精确命中的引物模式在窗口内存在重叠重复出现时，anchor 必须优先
+/// 命中自身的起点，不能左漂到窗口内更早的周期重复，否则输出会吞入前一扩增子
+/// 之后的间隔序列、并让相邻片段的消费区间重叠。F1 = ACGT*5 周期为 4；在
+/// 第一扩增子后放 "CGT" 间隔时，第二扩增子的 F1 起点前 4 bp 处出现完整 F1。
+#[test]
+fn exact_periodic_primer_anchor_stays_at_the_selected_hit() {
+    let primers = panel();
+    let params = CutParams {
+        min_span: 50,
+        max_span: 800,
+        min_inner_len: 15,
+        max_edits: 0,
+        trim_primer: false,
+        normalize_orientation: true,
+        seed_len: 12,
+        split_multi: true,
+    };
+    let amp = fwd_amplicon(F1, R1, &cycle_seq(21));
+    let mut read = b"TT".to_vec();
+    read.extend_from_slice(&amp);
+    read.extend_from_slice(b"CGT");
+    read.extend_from_slice(&amp);
+    read.extend_from_slice(b"AA");
+    let f1_at = |pos: usize| pos + 2;
+    // Sanity: the periodic F1 occurs 4 bp before its own selected hit.
+    assert_eq!(&read[f1_at(0)..f1_at(0) + 20], F1);
+    let second_start = f1_at(0) + 61 + 3;
+    assert_eq!(&read[second_start..second_start + 20], F1);
+    assert_eq!(&read[second_start - 4..second_start + 16], F1);
+
+    let outcome = verify_read(&read, &primers, params, "exact periodic anchor");
+    match &outcome {
+        Outcome::Multi(m) => {
+            assert_eq!(m.failures, 0);
+            assert_eq!(m.fragments.len(), 2);
+            assert_eq!(m.fragments[0].output_start, f1_at(0));
+            assert_eq!(m.fragments[0].output_end, f1_at(0) + 61);
+            assert_eq!(m.fragments[1].output_start, second_start);
+            assert_eq!(m.fragments[1].output_end, second_start + 61);
+            assert_eq!(m.fragments[1].anchor_left, AnchorKind::Exact);
+        }
+        other => panic!("expected two fragments, got {other:?}"),
+    }
+}
+
+/// 回归：split-multi 的首次切割失败只封堵该配对跨度，读段上其它完整扩增子
+/// 仍会被提取（首次切割失败与后续失败隔离语义统一）。
+#[test]
+fn split_multi_first_cut_failure_is_isolated_and_continues() {
+    let primers = panel();
+    let params = CutParams {
+        min_span: 50,
+        max_span: 800,
+        min_inner_len: 15,
+        max_edits: 0,
+        trim_primer: true,
+        normalize_orientation: true,
+        seed_len: 12,
+        split_multi: true,
+    };
+    // Short P1 amplicon (span 52, inner 12 => InnerTooShort) is selected first
+    // because it has the shortest span; the valid P2 amplicon must still be cut.
+    let mut read = b"TT".to_vec();
+    read.extend_from_slice(&fwd_amplicon(F1, R1, &cycle_seq(12)));
+    read.extend_from_slice(b"TTTT");
+    read.extend_from_slice(&fwd_amplicon(F2, R2, &cycle_seq(21)));
+    read.extend_from_slice(b"AA");
+    let outcome = verify_read(&read, &primers, params, "first-cut failure isolation");
+    match &outcome {
+        Outcome::Multi(m) => {
+            assert_eq!(m.fragments.len(), 1);
+            assert_eq!(m.failures, 1);
+            assert!(!m.truncated);
+            assert_eq!(m.fragments[0].primer_idx, 1);
+            assert_eq!(
+                &read[m.fragments[0].output_start..m.fragments[0].output_end],
+                cycle_seq(21).as_slice()
+            );
+        }
+        other => panic!("expected Multi with P2 fragment, got {other:?}"),
+    }
+}
+
+/// 回归：split-multi 近似救援使用阈值语义，精确拷贝不再压制同引物串联的
+/// 1 编辑突变拷贝，第二片段可被救回并标记 rescued。
+#[test]
+fn approximate_rescue_recovers_mutated_tandem_copy() {
+    let primers = panel();
+    let params = CutParams {
+        min_span: 50,
+        max_span: 800,
+        min_inner_len: 15,
+        max_edits: 1,
+        trim_primer: true,
+        normalize_orientation: true,
+        seed_len: 12,
+        split_multi: true,
+    };
+    let mut read = b"TT".to_vec();
+    read.extend_from_slice(&fwd_amplicon(F1, R1, &cycle_seq(21)));
+    read.extend_from_slice(b"TTTT");
+    let mut mutated = fwd_amplicon(F1, R1, &cycle_seq(21));
+    mutated[7] = b'G';
+    assert_eq!(edit_distance(F1, &mutated[..20]), Some(1));
+    read.extend_from_slice(&mutated);
+    read.extend_from_slice(b"AA");
+
+    let outcome = verify_read(&read, &primers, params, "approx mutated tandem copy");
+    let fragments = fragments_of(&outcome);
+    assert_eq!(fragments.len(), 2);
+    assert!(!fragments[0].rescued);
+    assert!(fragments[1].rescued);
+}
+
+/// 回归：初始近似阶段 best-only 因一个无法配对的精确引物命中而漏掉突变
+/// 扩增子时，split-multi 回退到阈值命中并救回该扩增子。
+#[test]
+fn approximate_rescue_recovers_amplicon_suppressed_by_unpaired_exact_hit() {
+    let primers = panel();
+    let params = CutParams {
+        min_span: 50,
+        max_span: 100,
+        min_inner_len: 15,
+        max_edits: 1,
+        trim_primer: true,
+        normalize_orientation: true,
+        seed_len: 12,
+        split_multi: true,
+    };
+    let mut mutated = fwd_amplicon(F1, R1, &cycle_seq(21));
+    mutated[7] = b'G';
+    let mut read = b"TT".to_vec();
+    read.extend_from_slice(&mutated);
+    read.extend_from_slice(&[b'T'; 100]);
+    // Unpaired exact F1 after the amplicon: ordered left/right pair impossible
+    // (and any reverse-orientation span exceeds max_span), but under
+    // global-best semantics it would suppress the mutated F1 copy.
+    read.extend_from_slice(F1);
+    read.extend_from_slice(b"AA");
+    let outcome = verify_read(&read, &primers, params, "unpaired exact suppression");
+    let fragments = fragments_of(&outcome);
+    assert_eq!(fragments.len(), 1);
+    assert!(fragments[0].rescued);
+    assert_eq!(
+        &read[fragments[0].output_start..fragments[0].output_end],
+        cycle_seq(21).as_slice()
+    );
+}
+
+/// 回归：同一引物不同编辑数的多个拷贝在 split-multi 下都能被提取
+/// （阈值近似 + 已消费区间掩码）。
+#[test]
+fn approximate_rescue_recovers_copies_with_different_edit_counts() {
+    let primers = panel();
+    let params = CutParams {
+        min_span: 50,
+        max_span: 800,
+        min_inner_len: 15,
+        max_edits: 2,
+        trim_primer: true,
+        normalize_orientation: true,
+        seed_len: 12,
+        split_multi: true,
+    };
+    let mut once = fwd_amplicon(F1, R1, &cycle_seq(21));
+    once[7] = b'G';
+    let mut twice = fwd_amplicon(F1, R1, &cycle_seq(21));
+    twice[7] = b'G';
+    twice[12] = b'C';
+    assert_eq!(edit_distance(F1, &once[..20]), Some(1));
+    assert_eq!(edit_distance(F1, &twice[..20]), Some(2));
+    let mut read = b"TT".to_vec();
+    read.extend_from_slice(&once);
+    read.extend_from_slice(b"TTTT");
+    read.extend_from_slice(&twice);
+    read.extend_from_slice(b"AA");
+    let outcome = verify_read(&read, &primers, params, "approx different edit counts");
+    let fragments = fragments_of(&outcome);
+    assert_eq!(fragments.len(), 2);
+    assert!(fragments.iter().all(|f| f.rescued));
+}
+
+/// 形式化验证补强：近似救援的命中缓冲上限必须至少覆盖容量上限之外的一个
+/// 额外候选，否则超过上限的串联拷贝会被静默丢弃，导致本应 truncated=true
+/// 的读段报告 truncated=false。65 个带 1 个替换的 F1 拷贝全部经近似匹配
+/// 命中；前 64 个被提取后，第 65 个必须仍可见以触发截断标记。
+#[test]
+fn approximate_rescue_sees_pair_beyond_fragment_cap() {
+    let primers = panel();
+    let params = CutParams {
+        min_span: 50,
+        max_span: 800,
+        min_inner_len: 15,
+        max_edits: 1,
+        trim_primer: true,
+        normalize_orientation: true,
+        seed_len: 12,
+        split_multi: true,
+    };
+    let mut mutated = fwd_amplicon(F1, R1, &cycle_seq(21));
+    mutated[7] = b'G';
+    assert_eq!(edit_distance(F1, &mutated[..20]), Some(1));
+    let mut read = b"TT".to_vec();
+    for i in 0..65 {
+        if i > 0 {
+            read.extend_from_slice(b"TTTT");
+        }
+        read.extend_from_slice(&mutated);
+    }
+    read.extend_from_slice(b"AA");
+    let mut cutter = Cutter::new(&primers, params).unwrap();
+    let (outcome, trace) = classify_traced(&mut cutter, &read);
+    match &outcome {
+        Outcome::Multi(m) => {
+            assert_eq!(m.fragments.len(), max_fragments());
+            assert_eq!(m.failures, 0);
+            assert!(
+                m.truncated,
+                "a 65th approximate amplicon remains but matcher hit caps hid it"
+            );
+            assert_eq!(trace.len(), max_fragments());
+        }
+        other => panic!("expected Multi, got {other:?}"),
+    }
+}
+
+/// 补充随机差分：低跨度/短内段/高编辑参数下覆盖重叠引物命中、夹取失败路径
+/// 与近似锚定移位。原有随机套件的 min_span ≥ 40，几乎不触发夹取失败分支。
+#[test]
+fn randomized_low_span_reads_conform_to_the_spec_model() {
+    let primers = panel();
+    let mut rng = Rng::new(0xC0FF_EE42);
+    for iter in 0..400 {
+        let params = CutParams {
+            min_span: [10, 20, 30][rng.below(3)],
+            max_span: [200, 400][rng.below(2)],
+            min_inner_len: [1, 5, 10][rng.below(3)],
+            max_edits: [0, 1, 2][rng.below(3)],
+            trim_primer: rng.coin(),
+            normalize_orientation: true,
+            seed_len: 12,
+            split_multi: true,
+        };
+        let lead = rng.below(8);
+        let mut read = random_acgt(&mut rng, lead);
+        let n_amp = 1 + rng.below(3);
+        for i in 0..n_amp {
+            if i > 0 {
+                let gap = rng.below(6);
+                read.extend(random_acgt(&mut rng, gap));
+            }
+            let (f, r) = if rng.coin() { (F1, R1) } else { (F2, R2) };
+            let ins_len = [1, 3, 8, 21, 41][rng.below(5)];
+            let insert = random_acgt(&mut rng, ins_len);
+            let mut amp = if rng.coin() {
+                fwd_amplicon(f, r, &insert)
+            } else {
+                rev_amplicon(f, r, &insert)
+            };
+            if params.max_edits > 0 && rng.coin() {
+                let subs = 1 + rng.below(params.max_edits.min(2) as usize);
+                for _ in 0..subs {
+                    let pos = rng.below(amp.len());
+                    mutate_base(&mut amp, pos, &mut rng);
+                }
+            }
+            read.extend_from_slice(&amp);
+        }
+        let trail = rng.below(8);
+        read.extend(random_acgt(&mut rng, trail));
+        let ctx = ctx_with_params(&format!("low-span iter={iter}"), &read, &params);
+        verify_read(&read, &primers, params, &ctx);
+    }
+}

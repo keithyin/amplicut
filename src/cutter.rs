@@ -4,14 +4,16 @@ use anyhow::{Result, bail};
 
 use crate::dna;
 use crate::fastq::FastqRecord;
-use crate::matcher::{Hit, HitSet, Matcher, Side};
 pub use crate::matcher::Orient;
+use crate::matcher::{Hit, HitSet, Matcher, Side};
 use crate::primers::Primer;
 
 const ANCHOR_WINDOW: usize = 6;
 const PARTIAL_WINDOW: usize = 12;
 const PARTIAL_MIN_RUN: usize = 10;
-/// Safety cap on fragments extracted from one read (--split-multi).
+/// Safety cap on cut attempts per read (`fragments + failures`), and hence
+/// also the maximum number of fragments extracted from one read
+/// (--split-multi).
 const MAX_FRAGMENTS: usize = 64;
 
 /// Upper bound on fragments extracted from one read.
@@ -138,7 +140,8 @@ pub struct MultiMatched {
     pub fragments: Vec<Matched>,
     /// Pairs that were found but could not be cut (boundary/length failures).
     pub failures: u32,
-    /// Extraction stopped early because the `MAX_FRAGMENTS` cap was reached.
+    /// Extraction stopped early because the `MAX_FRAGMENTS` attempt budget
+    /// (`fragments + failures`) was reached while a pair was still available.
     pub truncated: bool,
 }
 
@@ -214,7 +217,18 @@ impl Cutter {
                 self.matcher
                     .approximate_hits(read, self.params.max_edits, &mut self.hits);
                 approx_run = true;
-                let found = self.select_pair(&[]);
+                let mut found = self.select_pair(&[]);
+                if found.is_none() && self.params.split_multi {
+                    // Preserve single-mode first-fragment selection when the
+                    // best-only pass succeeds, but fall back to threshold
+                    // hits when it finds no valid pair.
+                    self.matcher.approximate_hits_below(
+                        read,
+                        self.params.max_edits,
+                        &mut self.hits,
+                    );
+                    found = self.select_pair(&[]);
+                }
                 let rescued = found.is_some();
                 (found, rescued)
             }
@@ -235,63 +249,90 @@ impl Cutter {
         };
         let multi_pair = !self.params.split_multi && pairable > 1;
 
-        match self.cut(read, &pair) {
-            Ok((mut matched, consumed)) if !self.params.split_multi => {
-                // Hot path: no splitting, so no allocations are needed.
-                if let Some(trace) = trace.as_deref_mut() {
-                    trace.push(consumed);
-                }
-                matched.rescued = rescued;
-                matched.multi_pair = multi_pair;
-                Outcome::Matched(matched)
-            }
-            Ok((mut matched, consumed)) => {
-                matched.rescued = rescued;
-                let mut fragments = vec![matched];
-                let mut consumed_regions = vec![consumed];
-                let mut failures = 0_u32;
-                let mut truncated = false;
-                self.split_rest(
-                    read,
-                    &mut fragments,
-                    &mut consumed_regions,
-                    &mut failures,
-                    &mut approx_run,
-                    &mut truncated,
-                );
-                if let Some(trace) = trace.as_deref_mut() {
-                    *trace = consumed_regions;
-                }
-                if fragments.len() == 1 && failures == 0 {
-                    let mut matched = fragments[0];
+        if !self.params.split_multi {
+            return match self.cut(read, &pair) {
+                Ok((mut matched, consumed)) => {
+                    // Hot path: no splitting, so no allocations are needed.
+                    if let Some(trace) = trace.as_deref_mut() {
+                        trace.push(consumed);
+                    }
+                    matched.rescued = rescued;
                     matched.multi_pair = multi_pair;
                     Outcome::Matched(matched)
-                } else {
-                    Outcome::Multi(MultiMatched {
-                        fragments,
-                        failures,
-                        truncated,
-                    })
                 }
+                Err(reason) => Outcome::Unmatched(Unmatched {
+                    reason,
+                    rescued,
+                    multi_pair,
+                }),
+            };
+        }
+
+        let mut fragments = Vec::new();
+        let mut consumed_regions = Vec::new();
+        let mut failures = 0_u32;
+        let mut truncated = false;
+        let mut first_failure = None;
+        match self.cut(read, &pair) {
+            Ok((mut matched, consumed)) => {
+                matched.rescued = rescued;
+                fragments.push(matched);
+                consumed_regions.push(consumed);
             }
-            Err(reason) => Outcome::Unmatched(Unmatched {
-                reason,
+            Err(reason) => {
+                // --split-multi: a failing first pair blocks only its own span
+                // so other amplicons on the read can still be extracted.
+                first_failure = Some(reason);
+                record_failure(&pair, &mut failures, &mut consumed_regions);
+            }
+        }
+        self.split_rest(
+            read,
+            &mut fragments,
+            &mut consumed_regions,
+            &mut failures,
+            &mut approx_run,
+            &mut truncated,
+        );
+        if let Some(trace) = trace {
+            *trace = consumed_regions;
+        }
+        if fragments.is_empty() {
+            return Outcome::Unmatched(Unmatched {
+                reason: first_failure.expect("split path made at least one cut attempt"),
                 rescued,
                 multi_pair,
-            }),
+            });
+        }
+        if fragments.len() == 1 && failures == 0 {
+            let mut matched = fragments[0];
+            matched.multi_pair = multi_pair;
+            Outcome::Matched(matched)
+        } else {
+            Outcome::Multi(MultiMatched {
+                fragments,
+                failures,
+                truncated,
+            })
         }
     }
 
     /// Greedily extracts further amplicons outside `consumed_regions`.
     ///
-    /// A later pair whose cut fails blocks its span instead of aborting the
-    /// read, so other fragments can still be extracted. Approximate rescue
-    /// can shift an anchor by up to `PARTIAL_WINDOW` bases, pushing an output
-    /// outside the pair span checked by `select_pair`; such an output is
-    /// clamped to the nearest boundary of the overlapping fragment so that
-    /// both fragments are kept without duplicated bases, and is only treated
-    /// as a failure when it cannot be clamped. `truncated` is set when the
-    /// `MAX_FRAGMENTS` cap stopped further extraction.
+    /// Any pair whose cut fails (including the initial pair, which is handled
+    /// by the caller before entering this loop) blocks its span instead of
+    /// aborting the read, so other fragments can still be extracted. Once
+    /// exact hits are exhausted, split-multi switches to threshold
+    /// approximate hits (`<= max_edits` per end) computed on the read with
+    /// consumed regions masked out, so exact or closer copies of the same
+    /// pattern do not suppress mutated copies. Approximate rescue can shift
+    /// an anchor by up to `PARTIAL_WINDOW` bases, pushing an output outside
+    /// the pair span checked by `select_pair`; such an output is clamped to
+    /// the nearest boundary of the overlapping fragment so that both
+    /// fragments are kept without duplicated bases, and is only treated as a
+    /// failure when it cannot be clamped. `truncated` is set when the
+    /// `MAX_FRAGMENTS` attempt budget (`fragments + failures`) stopped further
+    /// extraction while another pair was still available.
     fn split_rest(
         &mut self,
         read: &[u8],
@@ -301,20 +342,32 @@ impl Cutter {
         approx_run: &mut bool,
         truncated: &mut bool,
     ) {
+        let mut threshold_ready = false;
         loop {
+            // If the initial rescue ran before any cut it used the
+            // single-mode best-only approx hits; switch to threshold hits on
+            // the remaining sequence so later copies are not suppressed.
+            if *approx_run && !threshold_ready && self.params.max_edits > 0 {
+                let masked = mask_consumed(read, consumed_regions);
+                self.matcher
+                    .approximate_hits_below(&masked, self.params.max_edits, &mut self.hits);
+                threshold_ready = true;
+            }
             let mut found = self.select_pair(consumed_regions);
             let mut rescued = false;
             if found.is_none() && self.params.max_edits > 0 && !*approx_run {
+                let masked = mask_consumed(read, consumed_regions);
                 self.matcher
-                    .approximate_hits(read, self.params.max_edits, &mut self.hits);
+                    .approximate_hits_below(&masked, self.params.max_edits, &mut self.hits);
                 *approx_run = true;
+                threshold_ready = true;
                 found = self.select_pair(consumed_regions);
                 rescued = found.is_some();
             }
             let Some((pair, _)) = found else {
                 break;
             };
-            if fragments.len() >= MAX_FRAGMENTS {
+            if fragments.len() + *failures as usize >= MAX_FRAGMENTS {
                 // Only reached when another pair was actually available.
                 *truncated = true;
                 break;
@@ -346,16 +399,12 @@ impl Cutter {
                         matched.rescued = rescued || pair.edits > 0;
                         fragments.push(matched);
                         consumed_regions.push(consumed);
-                    } else if record_failure(&pair, fragments.len(), failures, consumed_regions) {
-                        *truncated = true;
-                        break;
+                    } else {
+                        record_failure(&pair, failures, consumed_regions);
                     }
                 }
                 Err(_) => {
-                    if record_failure(&pair, fragments.len(), failures, consumed_regions) {
-                        *truncated = true;
-                        break;
-                    }
+                    record_failure(&pair, failures, consumed_regions);
                 }
             }
         }
@@ -488,18 +537,26 @@ fn pair_span(pair: &Pair) -> (usize, usize) {
     )
 }
 
-/// Records a failed cut: counts it and blocks the pair span. Returns whether
-/// the `MAX_FRAGMENTS` cap was reached.
-fn record_failure(
-    pair: &Pair,
-    fragments: usize,
-    failures: &mut u32,
-    consumed_regions: &mut Vec<(usize, usize)>,
-) -> bool {
+/// Copies `read` with already-consumed regions replaced by a non-DNA byte so
+/// approximate search only sees the remaining sequence.
+fn mask_consumed(read: &[u8], consumed: &[(usize, usize)]) -> Vec<u8> {
+    let mut masked = read.to_vec();
+    let n = masked.len();
+    for &(start, end) in consumed {
+        let start = start.min(n);
+        let end = end.min(n);
+        if start < end {
+            masked[start..end].fill(0);
+        }
+    }
+    masked
+}
+
+/// Records a failed cut: counts it and blocks the pair span.
+fn record_failure(pair: &Pair, failures: &mut u32, consumed_regions: &mut Vec<(usize, usize)>) {
     *failures += 1;
     let (lo, hi) = pair_span(pair);
     consumed_regions.push((lo, hi + 1));
-    fragments + *failures as usize >= MAX_FRAGMENTS
 }
 
 fn is_better(candidate: &Pair, best: Option<&Pair>) -> bool {
@@ -519,6 +576,13 @@ fn is_better(candidate: &Pair, best: Option<&Pair>) -> bool {
 fn anchor(read: &[u8], pattern: &[u8], approx_start: usize) -> (usize, AnchorKind) {
     if pattern.is_empty() {
         return (approx_start, AnchorKind::Approx);
+    }
+    // A hit anchored exactly at its own start must not drift leftwards to an
+    // overlapping repeat of the pattern inside the search window.
+    if approx_start + pattern.len() <= read.len()
+        && &read[approx_start..approx_start + pattern.len()] == pattern
+    {
+        return (approx_start, AnchorKind::Exact);
     }
     let window_start = approx_start.saturating_sub(ANCHOR_WINDOW);
     let window_end = (approx_start + pattern.len() + ANCHOR_WINDOW).min(read.len());
