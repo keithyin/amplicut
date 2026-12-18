@@ -54,6 +54,13 @@ fn parse_primers(text: &str, source: &str) -> Result<Vec<Primer>> {
         .map(|line| split_line(line, delimiter))
         .collect();
 
+    if rows.iter().any(|row| is_legacy_wide(row)) {
+        bail!(
+            "primer table {source}: wide format must have 4 columns \
+             (F-name, F-seq, R-name, R-seq) without a blank column"
+        );
+    }
+
     let has_header = !looks_wide(&rows[0]) && !looks_canonical_data(&rows[0]);
     let data_start = usize::from(has_header);
     if data_start >= rows.len() {
@@ -131,8 +138,8 @@ fn looks_canonical_data(row: &[String]) -> bool {
         && dna::is_acgtn(row[2].trim().as_bytes())
 }
 
-fn looks_wide(row: &[String]) -> bool {
-    if row.len() < 5 {
+fn is_legacy_wide(row: &[String]) -> bool {
+    if row.len() < 5 || !row[2].trim().is_empty() {
         return false;
     }
     let forward_name = row[0].trim().to_ascii_uppercase();
@@ -143,13 +150,25 @@ fn looks_wide(row: &[String]) -> bool {
         && dna::is_acgtn(row[4].trim().as_bytes())
 }
 
+fn looks_wide(row: &[String]) -> bool {
+    if row.len() < 4 {
+        return false;
+    }
+    let forward_name = row[0].trim().to_ascii_uppercase();
+    let reverse_name = row[2].trim().to_ascii_uppercase();
+    forward_name.ends_with('F')
+        && reverse_name.ends_with('R')
+        && dna::is_acgtn(row[1].trim().as_bytes())
+        && dna::is_acgtn(row[3].trim().as_bytes())
+}
+
 fn parse_wide(rows: &[Vec<String>], source: &str) -> Result<Vec<Primer>> {
     let mut primers = Vec::new();
     for (offset, row) in rows.iter().enumerate() {
         if !looks_wide(row) {
             if !row.iter().all(|cell| cell.trim().is_empty()) {
                 tracing::warn!(
-                    "{source}: skipping row {}: expected F-name, F-seq, blank, R-name, R-seq",
+                    "{source}: skipping row {}: expected F-name, F-seq, R-name, R-seq",
                     offset + 1
                 );
             }
@@ -162,7 +181,7 @@ fn parse_wide(rows: &[Vec<String>], source: &str) -> Result<Vec<Primer>> {
             .trim()
             .to_string();
         let forward = normalize_sequence(&row[1], &name, source)?;
-        let reverse = normalize_sequence(&row[4], &name, source)?;
+        let reverse = normalize_sequence(&row[3], &name, source)?;
         primers.push(Primer {
             name,
             forward,
@@ -366,15 +385,20 @@ mod tests {
 
     #[test]
     fn parses_wide_ssr_csv() {
-        let text = "PrimerName,Forward, ,PrimerName,Reverse\n\
-                    PC01F,CCACCAGCCTTACCTTATACGC,,PC01R,GTGCTTGGCCTCGCTAAGTG\n"
-            .replace("PrimerName,Forward", "引物名称,正向引物5'-3'")
-            .replace(",Reverse", ",反向引物5'-3'");
-        let primers = parse_primers(&text, "test").unwrap();
+        let text = "引物名称,正向引物5'-3',引物名称,反向引物5'-3'\n\
+                    PC01F,CCACCAGCCTTACCTTATACGC,PC01R,GTGCTTGGCCTCGCTAAGTG\n";
+        let primers = parse_primers(text, "test").unwrap();
         assert_eq!(primers.len(), 1);
         assert_eq!(primers[0].name, "PC01");
         assert_eq!(primers[0].forward, "CCACCAGCCTTACCTTATACGC");
         assert_eq!(primers[0].reverse, "GTGCTTGGCCTCGCTAAGTG");
+    }
+
+    #[test]
+    fn rejects_wide_table_with_blank_column() {
+        let text = "引物名称,正向引物5'-3',,引物名称,反向引物5'-3'\n\
+                    PC01F,CCACCAGCCTTACCTTATACGC,,PC01R,GTGCTTGGCCTCGCTAAGTG\n";
+        assert!(parse_primers(text, "test").is_err());
     }
 
     #[test]
@@ -415,8 +439,8 @@ mod tests {
 
     #[test]
     fn skips_unrecognized_wide_rows_with_warning() {
-        let text = "引物名称,正向引物5'-3',,引物名称,反向引物5'-3'\n\
-                    PC01F,CCACCAGCCTTACCTTATACGC,,PC01R,GTGCTTGGCCTCGCTAAGTG\n\
+        let text = "引物名称,正向引物5'-3',引物名称,反向引物5'-3'\n\
+                    PC01F,CCACCAGCCTTACCTTATACGC,PC01R,GTGCTTGGCCTCGCTAAGTG\n\
                     note,this,row,is,ignored\n";
         let primers = parse_primers(text, "test").unwrap();
         assert_eq!(primers.len(), 1);
